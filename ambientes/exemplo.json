@@ -1,0 +1,48 @@
+{
+  "app": {
+    "nome": "fabrica-agentica",
+    "descricao": "Fábrica Agêntica: agentes Claude Code via Unity Gateway",
+    "compute": "MEDIUM",
+    "grupoUsuarios": "",
+    "pastaWorkspace": "",
+    "fuso": "America/Sao_Paulo",
+    "administradores": []
+  },
+  "lakebase": {
+    "projeto": "fabrica-agentica",
+    "nomeExibicao": "Fábrica Agêntica",
+    "branch": "production",
+    "banco": "databricks_postgres"
+  },
+  "arquivos": {
+    "catalogo": "<catalogo-do-cliente>",
+    "schema": "fabrica_agentica",
+    "volume": "arquivos"
+  },
+  "warehouseId": "",
+  "modelos": {
+    "opus": "",
+    "sonnet": "",
+    "haiku": "",
+    "schemasExtras": [],
+    "planejador": "",
+    "residente": "",
+    "mestre": ""
+  },
+  "mcp": {
+    "schemasExtras": [],
+    "sqlEscrita": false
+  },
+  "skills": {
+    "repo": "databricks/databricks-agent-skills",
+    "versao": "latest",
+    "caminho": "plugins/databricks/claude",
+    "buscaUrl": "https://agenticskills.io/skills/find-skills",
+    "fuso": "America/Sao_Paulo",
+    "agendamento": ""
+  },
+  "permissoes": {
+    "modoPadrao": "default",
+    "permitirSemPerguntas": false
+  }
+}

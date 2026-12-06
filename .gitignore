@@ -1,0 +1,26 @@
+node_modules/
+web/dist/
+.DS_Store
+*.log
+.fabrica/
+
+
+# Ambientes de clientes (só o exemplo vai para o git)
+ambientes/*.json
+!ambientes/exemplo.json
+__pycache__/
+
+# Saídas geradas pelos testes (podem ter e-mails e caminhos pessoais; o repositório vai para clientes)
+tests/**/evidencias/
+tests/**/resultados/
+tests/frontend/screens/
+tests/frontend/lighthouse/
+# Relatórios dos testes citam o workspace testado: ficam locais
+tests/relatorios/
+
+# Segredos e estado local de ferramentas
+.env
+.env.*
+.databricks/
+*.local.yml
+.venv/

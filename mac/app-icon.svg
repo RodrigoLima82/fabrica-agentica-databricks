@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" shape-rendering="crispEdges">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a3044"/>
+      <stop offset="1" stop-color="#151821"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" shape-rendering="geometricPrecision"/>
+  <!-- fumaça -->
+  <rect x="640" y="168" width="48" height="40" fill="#9aa3b5" opacity="0.55"/>
+  <rect x="688" y="136" width="56" height="48" fill="#9aa3b5" opacity="0.4"/>
+  <rect x="600" y="208" width="40" height="32" fill="#9aa3b5" opacity="0.7"/>
+  <!-- chaminé -->
+  <rect x="616" y="240" width="88" height="200" fill="#3b4256"/>
+  <rect x="616" y="240" width="88" height="24" fill="#fbb315"/>
+  <!-- telhado em serra -->
+  <rect x="248" y="392" width="112" height="72" fill="#3b4256"/>
+  <rect x="392" y="392" width="112" height="72" fill="#3b4256"/>
+  <rect x="536" y="392" width="112" height="72" fill="#3b4256"/>
+  <rect x="248" y="376" width="112" height="16" fill="#4d5570"/>
+  <rect x="392" y="376" width="112" height="16" fill="#4d5570"/>
+  <rect x="536" y="376" width="112" height="16" fill="#4d5570"/>
+  <!-- corpo -->
+  <rect x="216" y="456" width="592" height="336" fill="#3b4256"/>
+  <rect x="216" y="456" width="592" height="16" fill="#4d5570"/>
+  <!-- janelas = estados -->
+  <rect x="272" y="528" width="104" height="104" fill="#0aac23"/>
+  <rect x="460" y="528" width="104" height="104" fill="#fbb315"/>
+  <rect x="648" y="528" width="104" height="104" fill="#dc3c3d"/>
+  <!-- porta -->
+  <rect x="460" y="680" width="104" height="112" fill="#1d2130"/>
+  <!-- faixa de segurança -->
+  <rect x="216" y="792" width="592" height="24" fill="#fbb315"/>
+  <rect x="248" y="792" width="32" height="24" fill="#151821"/>
+  <rect x="344" y="792" width="32" height="24" fill="#151821"/>
+  <rect x="440" y="792" width="32" height="24" fill="#151821"/>
+  <rect x="536" y="792" width="32" height="24" fill="#151821"/>
+  <rect x="632" y="792" width="32" height="24" fill="#151821"/>
+  <rect x="728" y="792" width="32" height="24" fill="#151821"/>
+</svg>

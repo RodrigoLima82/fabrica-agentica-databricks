@@ -1,0 +1,45 @@
+{
+  "name": "fabrica-agentica",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Painel local para monitorar, criar e orquestrar agentes Claude Code no Mac",
+  "type": "module",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "start": "node server/main.ts",
+    "dev": "node --watch server/main.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "vite build --config web/vite.config.ts",
+    "test": "node --test server/test/*.test.ts",
+    "hooks:install": "node scripts/install-hooks.ts",
+    "hooks:uninstall": "node scripts/uninstall-hooks.ts",
+    "mac:install": "zsh scripts/mac.sh install",
+    "mac:app": "zsh scripts/mac.sh app",
+    "mac:status": "zsh scripts/mac.sh status",
+    "mac:restart": "zsh scripts/mac.sh restart",
+    "mac:logs": "zsh scripts/mac.sh logs",
+    "mac:uninstall": "zsh scripts/mac.sh uninstall"
+  },
+  "dependencies": {
+    "@lydell/node-pty": "1.2.0-beta.18",
+    "@xterm/addon-serialize": "0.14.0",
+    "@xterm/headless": "6.0.0",
+    "pg": "8.23.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.12",
+    "@vitejs/plugin-react": "^5.0.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.6.0",
+    "vite": "^7.0.0"
+  }
+}

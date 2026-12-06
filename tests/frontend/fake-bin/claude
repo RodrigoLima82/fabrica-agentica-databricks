@@ -1,0 +1,13 @@
+#!/bin/bash
+# Claude falso para testes de frontend: sem LLM, sem custo.
+# - Modo -p (planejador de Times, resumo do Residente): falha na hora, como um CLI sem login.
+# - Modo interativo (agentes da Fábrica): imprime um banner e ecoa cada linha do stdin.
+for a in "$@"; do
+  if [ "$a" = "-p" ]; then
+    echo "fake-claude: modo -p desativado nos testes (sem LLM)" >&2
+    exit 3
+  fi
+done
+echo "=== FAKE CLAUDE (teste de frontend) ==="
+echo "argumentos: $*"
+while IFS= read -r l; do echo "resposta: $l"; done

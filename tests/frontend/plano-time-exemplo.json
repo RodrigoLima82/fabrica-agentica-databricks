@@ -1,0 +1,18 @@
+{
+  "plan": {
+    "name": "poc-ingestao",
+    "goal": "Criar uma POC de ingestão com testes",
+    "roles": [
+      { "id": "backend", "title": "Backend Eng", "emoji": "🛠️", "mission": "Implementar a ingestão." },
+      { "id": "qa", "title": "QA", "emoji": "🧪", "mission": "Testar a ingestão." }
+    ],
+    "tasks": [
+      { "id": "T1", "title": "Implementar o leitor", "role": "backend", "dependsOn": [] },
+      { "id": "T2", "title": "Escrever os testes", "role": "qa", "dependsOn": ["T1"] }
+    ],
+    "outOfScope": ["Infra de produção"],
+    "acceptance": ["Testes passando"]
+  },
+  "cwd": "/tmp/fabrica-fe-test/projeto-b",
+  "options": { "challenge": false, "worktrees": false, "permissionMode": "default", "model": "" }
+}

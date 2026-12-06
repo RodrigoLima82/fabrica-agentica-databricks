@@ -1,0 +1,56 @@
+#!/usr/bin/env node
+// CLI que os agentes da Fábrica Agêntica usam para falar com o painel.
+// Uso: fabrica status <estado> [pct] [nota] | ask "<pergunta>" | msg <papel> "<texto>" | done <TAREFA> [--report arq] | tasks | whoami
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const [, , cmd, ...args] = process.argv;
+const home = process.env.FABRICA_HOME || join(homedir(), '.fabrica');
+const url = (process.env.FABRICA_URL || 'http://127.0.0.1:4777') + '/api/cli';
+const agent = process.env.FABRICA_AGENT_ID;
+
+if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
+  console.log(`fabrica — comunicação com a Fábrica Agêntica
+
+  fabrica status <working|waiting|blocked> [0-100] "<nota>"
+  fabrica ask "<pergunta para o humano>"
+  fabrica msg <id-do-papel> "<mensagem para o colega>"
+  fabrica done <ID_DA_TAREFA> [--report <arquivo.md>]
+  fabrica tasks
+  fabrica whoami
+
+  Mestre de obras:
+  fabrica agents | read <agente> [linhas] | send <agente> "<pedido>" | wait <agente> [s]
+  fabrica spawn --name <nome> --cwd <pasta> [--role <papel>] [--model <m>] -- "<pedido>"
+  fabrica teams`);
+  process.exit(0);
+}
+if (!agent) {
+  console.error('fabrica: FABRICA_AGENT_ID não definido (este terminal não foi criado pela Fábrica).');
+  process.exit(2);
+}
+let token = '';
+try {
+  token = readFileSync(join(home, 'token'), 'utf8').trim();
+} catch {
+  console.error(`fabrica: token não encontrado em ${home}/token`);
+  process.exit(2);
+}
+try {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Fabrica-Token': token },
+    body: JSON.stringify({ agent, cmd, args }),
+    signal: AbortSignal.timeout(cmd === 'wait' ? (Number(args[1]) || 600) * 1000 + 30000 : 20000),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    console.error(`fabrica: erro ${res.status}: ${body.error ?? ''}`);
+    process.exit(1);
+  }
+  console.log(body.out ?? 'ok');
+} catch (err) {
+  console.error(`fabrica: painel indisponível em ${url} (${err.message}). Continue o trabalho e tente de novo depois.`);
+  process.exit(1);
+}
