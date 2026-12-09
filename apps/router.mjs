@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import os from 'node:os';
 import { homeSignature, restoreHome, snapshotHome, volumeEnabled } from './volume.mjs';
 import { atualizarSkills, carregar as carregarConfig, descrever, efetivo, isAdmin, salvar as salvarConfig, skillsStatus, versao as versaoConfig } from './config.mjs';
+import { SquadManager } from './squads.mjs';
 
 const USERS_DIR = join(os.homedir(), 'users');
 const FIRST_USER_PORT = 9100;
@@ -257,6 +258,85 @@ export function startRouter({ port, root, nodeFlags, log, serveDiag, onShutdown,
     }
   }
 
+  const squads = new SquadManager({ log });
+  void squads.load();
+
+  /** Empurra o estado de pausa de orçamento da squad para todas as Fábricas ativas dela. */
+  async function notificarSquad(squadId) {
+    for (const f of users.values()) {
+      if (f.exit) continue;
+      const st = squads.statusForUser(f.user);
+      if (squadId && st.squad?.id !== squadId && st.squad !== null) continue;
+      void fetch(`http://127.0.0.1:${f.port}/_interno/squad-pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ squad: st.squad?.name ?? null, paused: st.paused, reason: st.reason }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+  }
+
+  /** Valida token da Fábrica do usuário + Origin + privilégio de admin para mutações no roteador. */
+  async function exigirAdmin(req, res, email) {
+    const f = await fabricaFor(email);
+    let token = '';
+    try {
+      token = readFileSync(join(f.home, '.fabrica', 'token'), 'utf8').trim();
+    } catch {}
+    const origin = req.headers.origin;
+    const host = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim();
+    if (!token || req.headers['x-fabrica-token'] !== token) {
+      responder(res, 401, { error: 'token inválido' });
+      return false;
+    }
+    if (origin && new URL(origin).host !== host) {
+      responder(res, 403, { error: 'origem não permitida' });
+      return false;
+    }
+    if (!isAdmin(email)) {
+      responder(res, 403, { error: 'só administradores mudam esta configuração (FABRICA_ADMINS)' });
+      return false;
+    }
+    return true;
+  }
+
+  /** 💰 Orçamento por squad (Lakebase + pausa coordenada entre usuários). */
+  async function rotaSquads(req, res, email, caminho) {
+    if (req.method !== 'GET' && !(await exigirAdmin(req, res, email))) return;
+    try {
+      if (caminho === '/api/squads' && req.method === 'GET') {
+        return responder(res, 200, { admin: isAdmin(email), squads: squads.listStatuses(email, isAdmin(email)) });
+      }
+      if (caminho === '/api/squads' && req.method === 'POST') {
+        const corpo = await lerCorpo(req);
+        const st = await squads.upsert(corpo, email);
+        log(`squads: "${st.name}" salva por ${email}`);
+        void notificarSquad(st.id);
+        return responder(res, 200, { ok: true, squad: st });
+      }
+      const mResume = caminho.match(/^\/api\/squads\/([^/]+)\/resume$/);
+      if (mResume && req.method === 'POST') {
+        const id = decodeURIComponent(mResume[1]);
+        const corpo = await lerCorpo(req);
+        const st = await squads.resume(id, corpo, email);
+        log(`squads: "${st.name}" retomada (+US$ ${corpo.addUSD ?? 10}) por ${email}`);
+        void notificarSquad(st.id);
+        return responder(res, 200, { ok: true, squad: st });
+      }
+      const mDel = caminho.match(/^\/api\/squads\/([^/]+)$/);
+      if (mDel && req.method === 'DELETE') {
+        const id = decodeURIComponent(mDel[1]);
+        await squads.remove(id);
+        log(`squads: "${id}" removida por ${email}`);
+        void notificarSquad(null);
+        return responder(res, 200, { ok: true });
+      }
+      return responder(res, 404, { error: 'rota não encontrada' });
+    } catch (e) {
+      return responder(res, e.status ?? 400, { error: e.message });
+    }
+  }
+
   void carregarConfig(log);
 
   const server = createServer(async (req, res) => {
@@ -264,6 +344,24 @@ export function startRouter({ port, root, nodeFlags, log, serveDiag, onShutdown,
     if (req.url === '/_interno/config') {
       if (!localSemProxy(req)) return responder(res, 403, { error: 'só no loopback' });
       return responder(res, 200, { versao: versaoConfig(), env: efetivo() });
+    }
+    // Reporte de gasto de cada Fábrica de usuário → agrega por squad e coordena pausa.
+    if (req.url === '/_interno/spend' && req.method === 'POST') {
+      if (!localSemProxy(req)) return responder(res, 403, { error: 'só no loopback' });
+      try {
+        const corpo = await lerCorpo(req);
+        const st = squads.reportSpend(corpo.email, corpo);
+        if (st.transition && st.squad) void notificarSquad(st.squad.id);
+        return responder(res, 200, { squad: st.squad?.name ?? null, paused: st.paused, reason: st.reason });
+      } catch (e) {
+        return responder(res, 400, { error: e.message });
+      }
+    }
+    if (req.url?.startsWith('/_interno/squad-status')) {
+      if (!localSemProxy(req)) return responder(res, 403, { error: 'só no loopback' });
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const st = squads.statusForUser(u.searchParams.get('email') ?? '');
+      return responder(res, 200, { squad: st.squad?.name ?? null, paused: st.paused, reason: st.reason });
     }
     // Diagnóstico: cada pessoa vê só a própria Fábrica (nunca o e-mail ou a pasta das outras).
     if (req.url === '/apps-diag' || req.url?.startsWith('/apps-diag?')) return serveDiag(res, [...users.values()].filter((f) => f.user === identityOf(req)), users.size);
@@ -274,6 +372,7 @@ export function startRouter({ port, root, nodeFlags, log, serveDiag, onShutdown,
     }
     const caminho = (req.url ?? '').split('?')[0];
     if (caminho === '/api/config' || caminho.startsWith('/api/config/')) return configuracoes(req, res, email, caminho);
+    if (caminho === '/api/squads' || caminho.startsWith('/api/squads/')) return rotaSquads(req, res, email, caminho);
     let f;
     try {
       f = await fabricaFor(email);

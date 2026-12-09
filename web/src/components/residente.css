@@ -51,7 +51,8 @@
 .res-spend.warn .res-money { color: var(--warn); }
 .res-spend.crit .res-money { color: var(--danger-text); }
 .res-cap-edit { display: flex; gap: 8px; align-items: flex-end; }
-.res-cap-edit label { flex: 1; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-2); }
+.res-cap-edit.wrap { flex-wrap: wrap; }
+.res-cap-edit label { flex: 1; min-width: 120px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-2); }
 
 /* resumo */
 .res-summary { margin: 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }

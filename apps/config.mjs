@@ -38,6 +38,9 @@ export const CAMPOS = [
   { env: 'FABRICA_MCP_SQL_WRITE', grupo: 'MCPs', rotulo: 'SQL com escrita', tipo: 'bool', ajuda: 'Desligado: os agentes só leem pelo MCP de SQL.' },
   { env: 'FABRICA_MCP_SCHEMAS', grupo: 'MCPs', rotulo: 'Schemas com MCP services próprios', tipo: 'lista', ajuda: 'catalogo.schema, separados por vírgula (além de system.ai).' },
   { env: 'FABRICA_FIND_SKILLS_URL', grupo: 'Skills', rotulo: 'Onde os agentes buscam skills que faltarem', tipo: 'url', ajuda: 'Usado quando houver um MCP de busca disponível.' },
+  { env: 'FABRICA_SQUAD_BLOCK_GATEWAY', grupo: 'Orçamento', rotulo: 'Bloquear token do AI Gateway quando a squad pausar', tipo: 'bool', ajuda: 'Ligado: além de pausar os agentes, recusa novos tokens em /api/gateway/token enquanto a squad estiver pausada.' },
+  { env: 'FABRICA_MLFLOW_EXPERIMENT_ID', grupo: 'Observabilidade', rotulo: 'Experiment ID do MLflow Tracing', tipo: 'texto', ajuda: 'ID numérico do experimento MLflow onde os traces unificados (modelo + ferramentas + task_id) serão registrados.' },
+  { env: 'FABRICA_MLFLOW_UC_TABLE', grupo: 'Observabilidade', rotulo: 'Tabela Unity Catalog de traces (_otel_spans)', tipo: 'uc_tabela', ajuda: 'Opcional: catalogo.schema.prefixo_otel_spans para gravar os traces direto no Unity Catalog.' },
   { env: 'TZ', grupo: 'Geral', rotulo: 'Fuso horário', tipo: 'fuso', ajuda: 'Horário dos agendados e dos agentes (ex.: America/Sao_Paulo).' },
 ];
 
@@ -81,6 +84,12 @@ function valida(campo, v) {
       } catch {
         throw new Error(`${campo.rotulo}: fuso desconhecido`);
       }
+      return s;
+    case 'uc_tabela':
+      if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(s)) throw new Error(`${campo.rotulo}: use catalogo.schema.tabela`);
+      return s;
+    case 'texto':
+      if (s.length > 160) throw new Error(`${campo.rotulo}: texto muito longo`);
       return s;
     default:
       return s;

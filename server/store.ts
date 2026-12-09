@@ -180,6 +180,15 @@ export class Store extends EventEmitter {
     this.nudge();
   }
 
+  /** Spans recentes (LLM + ferramentas) capturados do transcript de um agente na janela pedida. */
+  getRecentSpans(key: string, since = 0, until = Number.MAX_SAFE_INTEGER) {
+    const a = this.getAgent(key);
+    const sid = a?.sessionId ?? this.managed.get(key)?.sessionId;
+    if (!sid) return [];
+    const spans = this.tails.get(sid)?.summary.spans ?? [];
+    return spans.filter((s) => s.startedAt >= since && s.startedAt <= until).map((s) => ({ ...s }));
+  }
+
   // ---------------- agentes da Fábrica ----------------
 
   async resolveClaude(): Promise<string> {
@@ -576,11 +585,11 @@ export class Store extends EventEmitter {
     const oldTail = this.tails.get(rec.sessionId);
     let sess: TotalsCarry = {};
     if (oldTail) {
-      sess = { tokens: oldTail.summary.tokens, costUSD: oldTail.summary.costUSD, linesAdded: oldTail.summary.linesAdded, linesRemoved: oldTail.summary.linesRemoved };
+      sess = { tokens: oldTail.summary.tokens, costUSD: oldTail.summary.costUSD, linesAdded: oldTail.summary.linesAdded, linesRemoved: oldTail.summary.linesRemoved, toolCalls: oldTail.summary.toolCalls };
     } else if (rec.transcriptPath && existsSync(rec.transcriptPath)) {
       const t = new TranscriptTail(rec.transcriptPath, `carry:${rec.key}`);
       await t.scanTotals();
-      sess = { tokens: t.summary.tokens, costUSD: t.summary.costUSD, linesAdded: t.summary.linesAdded, linesRemoved: t.summary.linesRemoved };
+      sess = { tokens: t.summary.tokens, costUSD: t.summary.costUSD, linesAdded: t.summary.linesAdded, linesRemoved: t.summary.linesRemoved, toolCalls: t.summary.toolCalls };
     }
     return mergeCarry(rec.carry, sess);
   }
@@ -651,6 +660,7 @@ export class Store extends EventEmitter {
       linesAdded: totals?.linesAdded,
       linesRemoved: totals?.linesRemoved,
       tokens: totals?.tokens,
+      toolCalls: totals?.toolCalls,
       model: s?.model ?? m?.model,
       permissionMode: m?.permissionMode ?? s?.mode,
       cmux: o.cmux,

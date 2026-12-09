@@ -29,7 +29,8 @@ const RUNS_KEPT = 30;
 const TICK_MS = 10_000;
 const SUMMARY_MAX = 600;
 const MAX_CAPTURE = 8 * 1024 * 1024;
-const DEFAULT_MODEL = process.env.FABRICA_SCHEDULE_MODEL || 'sonnet';
+/** Modelo dos agendados sem modelo escolhido (⚙️ Configurações → FABRICA_SCHEDULE_MODEL), lido a cada uso. */
+const defaultModel = () => process.env.FABRICA_SCHEDULE_MODEL || 'sonnet';
 const DEFAULT_BUDGET = 0.5;
 const DEFAULT_TIMEOUT_MIN = 10;
 /** Ferramentas que alteram arquivos: negadas por padrão, a não ser que estejam no escopo. */
@@ -576,6 +577,10 @@ export class Scheduler {
   private queue: QueueItem[] = [];
   /** Sessões das próprias rodadas: não devem disparar gatilhos "agente parou". */
   private readonly ownSessions = new Map<string, number>();
+  /** Gate de orçamento: quando devolve um motivo, novas rodadas agendadas ficam bloqueadas. */
+  isPaused?: () => string | null;
+  /** Callback opcional ao finalizar uma rodada (para trace unificado). */
+  onRunFinished?: (schedule: Schedule, run: Run) => void;
   private agentStates = new Map<string, AgentState>();
   private timer: NodeJS.Timeout | null = null;
 
@@ -824,6 +829,11 @@ export class Scheduler {
    */
   enqueue(scheduleId: string, reason: string, kind: TriggerType, opts: { agentKey?: string; extra?: string[] } = {}): Queued {
     const s = this.require(scheduleId);
+    const paused = this.isPaused?.();
+    if (paused) {
+      if (kind === 'manual') throw new ScheduleError(429, `Pausado por orçamento: ${paused}`);
+      return 'coalesced';
+    }
     const item: QueueItem = { scheduleId, reason, kind, agentKey: opts.agentKey, extra: opts.extra ?? [] };
     const waiting = this.queue.find((q) => q.scheduleId === scheduleId);
     if (waiting) {
@@ -842,6 +852,7 @@ export class Scheduler {
   }
 
   private pump(): void {
+    if (this.isPaused?.()) return;
     this.queue = this.queue.filter((q) => this.schedules.has(q.scheduleId));
     while (this.active.size < MAX_PARALLEL) {
       const i = this.queue.findIndex((q) => !this.active.has(q.scheduleId));
@@ -887,7 +898,7 @@ export class Scheduler {
     const sessionId = randomUUID();
     this.ownSessions.set(sessionId, Date.now() + 30 * 60_000);
     const previous = (this.runs.get(s.id) ?? []).find((r) => r.id !== run.id && r.status !== 'running' && r.summary)?.summary;
-    const args = buildClaudeArgs({ scope: s.scope, model: s.model || DEFAULT_MODEL, maxBudgetUSD: s.limits.maxBudgetUSD, sessionId });
+    const args = buildClaudeArgs({ scope: s.scope, model: s.model || defaultModel(), maxBudgetUSD: s.limits.maxBudgetUSD, sessionId });
     const prompt = buildPrompt(s, { reason: item.reason, extra: item.extra, previous });
     const ex = await runProcess(claude, args, prompt, {
       cwd: s.cwd,
@@ -920,6 +931,7 @@ export class Scheduler {
         title: `${s.emoji} ${s.name}: ${RUN_LABEL[run.status]}${cost}`,
         detail: [run.summary, ...(run.needs ?? []).map((n) => `Precisa de você: ${n}`)].filter(Boolean).join('\n'),
       });
+      this.onRunFinished?.(s, run);
     }
     this.pump();
   }

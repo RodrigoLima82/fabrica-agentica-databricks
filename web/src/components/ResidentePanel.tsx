@@ -24,6 +24,22 @@ interface NotableGroup {
   counts: { prompts: number; says: number; asks: number; msgs: number; teams: number; alerts: number };
   items: AgentEvent[];
 }
+interface ResidenteSpend {
+  today: number;
+  cap: number;
+  baseCap: number;
+  bonusToday: number;
+  action: 'warn' | 'pause';
+  paused: boolean;
+  pauseReason?: string;
+  pauseSource?: 'daily' | 'squad';
+  since: number;
+}
+interface ResidenteEfficiency {
+  tasksDoneToday: number;
+  totalTaskCostToday: number;
+  avgCostPerTaskUSD: number | null;
+}
 interface ResidenteState {
   now: number;
   lastSeen: number | null;
@@ -35,7 +51,8 @@ interface ResidenteState {
   ignoredAlerts: Alert[];
   resolvedAlerts: ResolvedAlert[];
   journal: AgentEvent[];
-  spend: { today: number; cap: number; since: number };
+  spend: ResidenteSpend;
+  efficiency?: ResidenteEfficiency;
   summarizing: boolean;
 }
 
@@ -194,7 +211,7 @@ function HojeTab({ st, knownKeys, goOpen, goMestre, reload }: { st: ResidenteSta
         <Stat icon="💵" label="gasto na janela" value={money(c.costUSD)} />
       </div>
 
-      <SpendCard spend={st.spend} reload={reload} />
+      <SpendCard spend={st.spend} efficiency={st.efficiency} reload={reload} />
 
       <section className="res-card">
         <div className="res-card-head">
@@ -256,17 +273,29 @@ function Stat({ icon, label, value, warn }: { icon: string; label: string; value
   );
 }
 
-function SpendCard({ spend, reload }: { spend: ResidenteState['spend']; reload: () => Promise<void> }) {
+function SpendCard({ spend, efficiency, reload }: { spend: ResidenteState['spend']; efficiency?: ResidenteEfficiency; reload: () => Promise<void> }) {
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(String(spend.cap));
+  const [draft, setDraft] = useState(String(spend.baseCap ?? spend.cap));
+  const [action, setAction] = useState<'warn' | 'pause'>(spend.action ?? 'warn');
+  const [bonus, setBonus] = useState('5');
   const [err, setErr] = useState<string | null>(null);
   const pct = spend.cap > 0 ? spend.today / spend.cap : 0;
-  const tone = pct >= 1 ? 'crit' : pct >= 0.8 ? 'warn' : 'ok';
+  const tone = spend.paused || pct >= 1 ? 'crit' : pct >= 0.8 ? 'warn' : 'ok';
 
   const save = async () => {
     try {
-      await api('/api/residente/settings', { body: { dailyCapUSD: Number(draft.replace(',', '.')) } });
+      await api('/api/residente/settings', { body: { dailyCapUSD: Number(draft.replace(',', '.')), capAction: action } });
       setEditing(false);
+      setErr(null);
+      await reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const resume = async () => {
+    try {
+      await api('/api/residente/budget/resume', { body: { addUSD: Number(bonus.replace(',', '.')) } });
       setErr(null);
       await reload();
     } catch (e) {
@@ -284,7 +313,8 @@ function SpendCard({ spend, reload }: { spend: ResidenteState['spend']; reload: 
         <button
           className="btn ghost small"
           onClick={() => {
-            setDraft(String(spend.cap));
+            setDraft(String(spend.baseCap ?? spend.cap));
+            setAction(spend.action ?? 'warn');
             setEditing(!editing);
           }}
         >
@@ -294,12 +324,46 @@ function SpendCard({ spend, reload }: { spend: ResidenteState['spend']; reload: 
       <div className="res-bar" role="progressbar" aria-label="Gasto de hoje" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.round(pct * 100))}>
         <span style={{ width: `${Math.min(pct, 1) * 100}%` }} />
       </div>
-      <div className="small muted">{pct >= 1 ? '⚠️ Teto diário atingido.' : pct >= 0.8 ? '⚠️ Perto do teto.' : `${Math.round(pct * 100)}% do teto de hoje`}</div>
-      {editing && (
+      <div className="small muted">
+        {spend.paused
+          ? `⏸ ${spend.pauseReason ?? 'Agentes pausados pelo teto de orçamento.'}`
+          : pct >= 1
+            ? '⚠️ Teto diário atingido.'
+            : pct >= 0.8
+              ? '⚠️ Perto do teto.'
+              : `${Math.round(pct * 100)}% do teto de hoje`}
+        {' · '}
+        {spend.action === 'pause' ? 'pausa automática ao atingir 100%' : 'apenas avisa'}
+        {spend.bonusToday > 0 ? ` · +${money(spend.bonusToday)} liberados hoje` : ''}
+      </div>
+      {efficiency && efficiency.avgCostPerTaskUSD !== null && (
+        <div className="small muted">
+          ⚡ Eficiência hoje: <b>{money(efficiency.avgCostPerTaskUSD)}</b>/tarefa ({efficiency.tasksDoneToday} concluída{efficiency.tasksDoneToday > 1 ? 's' : ''})
+        </div>
+      )}
+      {spend.paused && spend.pauseSource !== 'squad' && (
         <div className="res-cap-edit">
+          <label>
+            Liberar crédito extra (US$)
+            <input type="number" min={0.5} step={0.5} value={bonus} onChange={(e) => setBonus(e.target.value)} />
+          </label>
+          <button className="btn small primary" onClick={() => void resume()}>
+            ▶ Liberar e retomar
+          </button>
+        </div>
+      )}
+      {editing && (
+        <div className="res-cap-edit wrap">
           <label>
             Teto diário (US$)
             <input type="number" min={0.5} step={0.5} value={draft} onChange={(e) => setDraft(e.target.value)} />
+          </label>
+          <label>
+            Ao atingir 100%
+            <select value={action} onChange={(e) => setAction(e.target.value as 'warn' | 'pause')}>
+              <option value="warn">Apenas avisar</option>
+              <option value="pause">Pausar agentes sozinho</option>
+            </select>
           </label>
           <button className="btn small primary" onClick={() => void save()}>
             Salvar
