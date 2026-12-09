@@ -4,7 +4,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { basename, join } from 'node:path';
 import { PROJECTS_DIR } from './config.ts';
-import type { AgentEvent, SubagentInfo, TokenTotals } from '../shared/types.ts';
+import type { AgentEvent, SubagentInfo, TokenTotals, TraceSpan } from '../shared/types.ts';
 
 export interface PendingTool {
   id: string;
@@ -19,6 +19,7 @@ export interface TotalsCarry {
   costUSD?: number;
   linesAdded?: number;
   linesRemoved?: number;
+  toolCalls?: number;
 }
 
 export interface TranscriptSummary {
@@ -29,6 +30,8 @@ export interface TranscriptSummary {
   costUSD?: number;
   linesAdded?: number;
   linesRemoved?: number;
+  /** Total cumulativo de chamadas de ferramenta nesta encarnação. */
+  toolCalls?: number;
   /** Totais cumulativos de tokens da sessão (soma de todos os modelos). */
   tokens?: TokenTotals;
   /** Totais herdados das encarnações anteriores desta sessão lógica. */
@@ -38,6 +41,16 @@ export interface TranscriptSummary {
   pending: PendingTool[];
   /** Subagentes (ferramenta Agent/Task) lançados por esta sessão. */
   subagents: SubagentInfo[];
+  /** Spans recentes (LLM + ferramentas) para montar traces unificados por tarefa. */
+  spans?: TraceSpan[];
+}
+
+const MAX_SPANS = 160;
+
+function pushSpan(summary: TranscriptSummary, span: TraceSpan): void {
+  const list = (summary.spans ??= []);
+  list.push(span);
+  if (list.length > MAX_SPANS) list.splice(0, list.length - MAX_SPANS);
 }
 
 /** Subagentes terminados ficam visíveis por meia hora (tempo de saírem de cena). */
@@ -138,16 +151,18 @@ export function mergeCarry(a: TotalsCarry | undefined, b: TotalsCarry | undefine
     costUSD: sumNum(a?.costUSD, b?.costUSD),
     linesAdded: sumNum(a?.linesAdded, b?.linesAdded),
     linesRemoved: sumNum(a?.linesRemoved, b?.linesRemoved),
+    toolCalls: sumNum(a?.toolCalls, b?.toolCalls),
   };
 }
 
 /** Totais para exibição: encarnação atual + herdados das anteriores. */
-export function totalWithCarry(s: TranscriptSummary): { costUSD?: number; linesAdded?: number; linesRemoved?: number; tokens?: TokenTotals } {
+export function totalWithCarry(s: TranscriptSummary): { costUSD?: number; linesAdded?: number; linesRemoved?: number; tokens?: TokenTotals; toolCalls?: number } {
   return {
     costUSD: sumNum(s.carry?.costUSD, s.costUSD),
     linesAdded: sumNum(s.carry?.linesAdded, s.linesAdded),
     linesRemoved: sumNum(s.carry?.linesRemoved, s.linesRemoved),
     tokens: sumTokens(s.carry?.tokens, s.tokens),
+    toolCalls: sumNum(s.carry?.toolCalls, s.toolCalls),
   };
 }
 
@@ -291,6 +306,11 @@ export function applyLine(obj: Record<string, unknown>, summary: TranscriptSumma
           const id = str(item.tool_use_id);
           const pending = summary.pending.find((p) => p.id === id);
           summary.pending = summary.pending.filter((p) => p.id !== id);
+          const span = summary.spans?.find((s) => s.kind === 'tool' && s.id === id && s.endedAt === undefined);
+          if (span) {
+            span.endedAt = when;
+            span.ok = item.is_error !== true;
+          }
           const resultText = textFromContent(item.content) || str(item.content);
           noteSubResult(summary, id, resultText, item.is_error === true, when);
           if (item.is_error === true) {
@@ -331,11 +351,29 @@ export function applyLine(obj: Record<string, unknown>, summary: TranscriptSumma
   if (countUsage) {
     const u = msg.usage as Record<string, unknown> | undefined;
     if (u && typeof u === 'object') {
+      const turnTokens: TokenTotals = {
+        input: num(u.input_tokens),
+        output: num(u.output_tokens),
+        cacheRead: num(u.cache_read_input_tokens),
+        cacheCreate: num(u.cache_creation_input_tokens),
+      };
       const t = (summary.tokens ??= { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 });
-      t.input += num(u.input_tokens);
-      t.output += num(u.output_tokens);
-      t.cacheRead += num(u.cache_read_input_tokens);
-      t.cacheCreate += num(u.cache_creation_input_tokens);
+      t.input += turnTokens.input;
+      t.output += turnTokens.output;
+      t.cacheRead += turnTokens.cacheRead;
+      t.cacheCreate += turnTokens.cacheCreate;
+      if (!sidechain && turnTokens.input + turnTokens.output + turnTokens.cacheRead + turnTokens.cacheCreate > 0) {
+        pushSpan(summary, {
+          id: uuid || `llm:${when}`,
+          kind: 'llm',
+          name: str(msg.model) || summary.model || 'llm',
+          model: str(msg.model) || summary.model,
+          startedAt: when,
+          endedAt: when,
+          ok: true,
+          tokens: turnTokens,
+        });
+      }
     }
   }
   const content = msg.content;
@@ -349,8 +387,19 @@ export function applyLine(obj: Record<string, unknown>, summary: TranscriptSumma
       events.push({ uid: `${uuid}:${i}`, agentKey, ts: when, kind: 'say', title: clip(text, 160), detail: keep(text, 8000), sidechain });
     } else if (item.type === 'tool_use') {
       const name = str(item.name);
+      const id = str(item.id) || `${uuid}:t${i}`;
       const input = (item.input as Record<string, unknown>) ?? {};
       const d = describeTool(name, input);
+      if (countUsage) summary.toolCalls = (summary.toolCalls ?? 0) + 1;
+      if (!sidechain) {
+        pushSpan(summary, {
+          id,
+          kind: 'tool',
+          name,
+          startedAt: when,
+          detail: d.detail ? clip(d.detail, 240) : d.title,
+        });
+      }
       if (!sidechain && (name === 'Agent' || name === 'Task')) {
         noteSubLaunch(summary, str(item.id), clip(str(input.description) || str(input.subagent_type) || 'subagente', 60), str(input.subagent_type) || undefined, when);
       }
@@ -476,6 +525,7 @@ export class TranscriptTail {
   private async scanFull(stopAt: number): Promise<void> {
     const rl = createInterface({ input: createReadStream(this.path, { encoding: 'utf8' }), crlfDelay: Infinity });
     const t = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 };
+    let toolCalls = 0;
     let costUSD: number | undefined;
     let linesAdded: number | undefined;
     let linesRemoved: number | undefined;
@@ -486,7 +536,7 @@ export class TranscriptTail {
       for await (const line of rl) {
         pos += Buffer.byteLength(line, 'utf8') + 1;
         if (pos > stopAt) break;
-        const isAssistant = line.includes('"usage"');
+        const isAssistant = line.includes('"usage"') || line.includes('"tool_use"');
         const isCost = !isAssistant && line.includes('"cost-state"');
         const isTitle = !isAssistant && !isCost && (line.includes('"ai-title"') || line.includes('"summary"'));
         if (!isAssistant && !isCost && !isTitle) continue;
@@ -497,12 +547,18 @@ export class TranscriptTail {
           continue;
         }
         if (isAssistant && o.type === 'assistant') {
-          const u = (o.message as Record<string, unknown> | undefined)?.usage as Record<string, unknown> | undefined;
+          const msg = o.message as Record<string, unknown> | undefined;
+          const u = msg?.usage as Record<string, unknown> | undefined;
           if (u && typeof u === 'object') {
             t.input += num(u.input_tokens);
             t.output += num(u.output_tokens);
             t.cacheRead += num(u.cache_read_input_tokens);
             t.cacheCreate += num(u.cache_creation_input_tokens);
+          }
+          if (Array.isArray(msg?.content)) {
+            for (const c of msg.content) {
+              if (c && typeof c === 'object' && (c as { type?: string }).type === 'tool_use') toolCalls++;
+            }
           }
         } else if (isCost && o.type === 'cost-state') {
           if (typeof o.totalCostUSD === 'number') costUSD = o.totalCostUSD;
@@ -526,6 +582,7 @@ export class TranscriptTail {
       cur.cacheRead += t.cacheRead;
       cur.cacheCreate += t.cacheCreate;
     }
+    if (toolCalls > 0) this.summary.toolCalls = (this.summary.toolCalls ?? 0) + toolCalls;
     // Custo/linhas são cumulativos: fica o maior (o poll pode ter trazido um mais novo).
     if (costUSD !== undefined && costUSD > (this.summary.costUSD ?? -1)) this.summary.costUSD = costUSD;
     if (linesAdded !== undefined && linesAdded > (this.summary.linesAdded ?? -1)) this.summary.linesAdded = linesAdded;

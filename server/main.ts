@@ -21,13 +21,14 @@ import { attachTerminal } from './termbridge.ts';
 import { openInCmux, focusInCmux, pasteToCmux, keyToCmux, readCmuxScreen } from './cmux.ts';
 import { Mestre } from './mestre.ts';
 import { Teams } from './teams.ts';
-import { Residente } from './residente.ts';
+import { Residente, startOfDay } from './residente.ts';
 import { Scheduler } from './scheduler.ts';
+import { Tracer, resolveMlflowConfig } from './tracing.ts';
 import { Notifier } from './notifier.ts';
 import { saveImage } from './uploads.ts';
 import { MESTRE_DIR } from './config.ts';
 import { installRuntime } from './install.ts';
-import { captureUserToken, configureClaudeForApps, resolveGatewayModels, gatewayCredential, gatewayMcps, gatewayToken, identity, isContainerLocal, jwtExpiry, jwtScopes, listGatewayModels, probeUserToken, refreshGatewayMcps, whenUserToken } from './gateway.ts';
+import { captureUserToken, configureClaudeForApps, resolveGatewayModels, gatewayCredential, gatewayMcps, gatewayToken, identity, isContainerLocal, jwtExpiry, jwtScopes, listGatewayModels, probeUserToken, refreshGatewayMcps, spCredential, whenUserToken, workspaceUrl } from './gateway.ts';
 import type { HookPayload } from './state.ts';
 import type { ServerMessage } from '../shared/types.ts';
 
@@ -91,8 +92,78 @@ const teams = new Teams(store);
 const mestre = new Mestre(store, teams);
 const residente = new Residente(store, teams);
 const scheduler = new Scheduler(store);
+const tracer = new Tracer();
 const notifier = new Notifier(store);
 store.teamsProvider = () => teams.list();
+
+let currentSquad: string | undefined;
+
+// Pausa automática por orçamento (diário ou da squad): interrompe agentes ativos sem perder contexto.
+residente.onBudgetPause = async () => {
+  for (const a of store.agents) {
+    if (a.state !== 'working') continue;
+    if (a.tmux?.alive) await sendKeys(a.tmux.session, 'Escape').catch(() => {});
+    else if (a.cmux?.workspaceId) await keyToCmux(a, 'escape').catch(() => {});
+  }
+};
+scheduler.isPaused = () => residente.budgetPauseReason();
+teams.isGloballyPaused = () => residente.budgetPauseReason();
+
+// Traces unificados (modelo + ferramentas + agent_id + task_id + squad) → MLflow Tracing na Databricks.
+tracer.getContext = () => ({ user: FABRICA_USER || undefined, squad: currentSquad });
+if (ON_APPS) {
+  tracer.getExportConfig = async () => {
+    const expId = (process.env.FABRICA_MLFLOW_EXPERIMENT_ID ?? '').trim() || undefined;
+    const ucTable = (process.env.FABRICA_MLFLOW_UC_TABLE ?? '').trim() || undefined;
+    const explicit = (process.env.FABRICA_OTEL_TRACES_ENDPOINT ?? '').trim() || undefined;
+    if (!expId && !ucTable && !explicit) return null;
+    try {
+      const cred = await spCredential();
+      return resolveMlflowConfig({ endpoint: explicit, workspaceHost: workspaceUrl(), experimentId: expId, ucTable, token: cred.token });
+    } catch {
+      return resolveMlflowConfig({ endpoint: explicit, workspaceHost: workspaceUrl(), experimentId: expId, ucTable });
+    }
+  };
+}
+
+teams.onTaskFinished = ({ team, task, role, agentKey, agent, outcome }) => {
+  const now = Date.now();
+  const startedAt = task.assignedAt ?? now;
+  const spans = store.getRecentSpans(agentKey, startedAt - 1000, now);
+  const tr = tracer.record({
+    agentKey,
+    agentName: agent?.name ?? role.title,
+    role: role.id,
+    teamId: team.id,
+    teamName: team.nick ?? team.name,
+    taskId: task.id,
+    taskTitle: task.title,
+    sessionId: agent?.sessionId,
+    startedAt,
+    endedAt: task.doneAt ?? now,
+    outcome,
+    costUSD: task.costUSD,
+    toolCalls: task.toolCalls,
+    spans,
+  });
+  return tr.traceId;
+};
+
+scheduler.onRunFinished = (schedule, run) => {
+  const endedAt = run.startedAt + (run.durationMs ?? 0);
+  tracer.record({
+    agentKey: `schedule:${schedule.id}`,
+    agentName: schedule.name,
+    role: 'scheduled',
+    taskId: run.id,
+    taskTitle: `${schedule.name} (${run.trigger})`,
+    startedAt: run.startedAt,
+    endedAt,
+    outcome: run.status === 'ok' ? 'done' : run.status === 'needs_you' ? 'needs_you' : 'error',
+    costUSD: run.costUSD,
+    spans: [],
+  });
+};
 
 // ---------------- segurança ----------------
 
@@ -225,6 +296,10 @@ route('POST', '/api/fs/mkdir', async (req, res) => {
 route('GET', '/api/gateway/token', async (req, res) => {
   if (!ON_APPS) throw new HttpError(404, 'rota não encontrada');
   if (!isContainerLocal(req)) throw new HttpError(403, 'só processos do próprio container');
+  if (process.env.FABRICA_SQUAD_BLOCK_GATEWAY === '1') {
+    const paused = residente.budgetPauseReason();
+    if (paused) throw new HttpError(429, `Bloqueado por orçamento: ${paused}`);
+  }
   const t = await gatewayToken();
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(t);
@@ -621,6 +696,7 @@ route('POST', '/api/hook', async (req, res) => {
 teams.registerRoutes(route, { json, readBody, HttpError: HttpError as unknown as new (s: number, m: string) => Error });
 residente.registerRoutes(route, { json, readBody, HttpError: HttpError as unknown as new (s: number, m: string) => Error });
 scheduler.registerRoutes(route, { json, readBody, HttpError: HttpError as unknown as new (s: number, m: string) => Error });
+tracer.registerRoutes(route, { json, HttpError: HttpError as unknown as new (s: number, m: string) => Error });
 
 // ---------------- estáticos ----------------
 
@@ -691,6 +767,15 @@ const server = createServer(async (req, res) => {
   if (ON_APPS) captureUserToken(req);
   try {
     if (!hostOk(req)) throw new HttpError(403, 'host não permitido');
+    // Pausa coordenada de squad enviada pelo roteador (só loopback do container).
+    if (ON_APPS && url.pathname === '/_interno/squad-pause' && req.method === 'POST') {
+      if (!isContainerLocal(req)) throw new HttpError(403, 'só no loopback');
+      const b = await readBody<{ squad?: string | null; paused?: boolean; reason?: string | null }>(req);
+      currentSquad = b.squad || undefined;
+      residente.setExternalPause(Boolean(b.paused), b.reason ?? undefined);
+      json(res, 200, { ok: true });
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
       if (!originOk(req)) throw new HttpError(403, 'origem não permitida');
       const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
@@ -788,6 +873,31 @@ server.listen(PORT, HOST, () => {
   store.start();
   teams.start();
   scheduler.start();
+  // No Apps: reporta gasto desta pessoa ao roteador para consolidar orçamento por squad.
+  const routerUrl = (process.env.FABRICA_ROUTER_URL ?? '').replace(/\/+$/, '');
+  if (ON_APPS && routerUrl && FABRICA_USER) {
+    const syncSpend = async () => {
+      try {
+        const now = Date.now();
+        const r = await fetch(`${routerUrl}/_interno/spend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: FABRICA_USER,
+            todayUSD: residente.spendSince(startOfDay(now)),
+            monthUSD: residente.spendThisMonth(now),
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!r.ok) return;
+        const j = (await r.json()) as { squad?: string | null; paused?: boolean; reason?: string | null };
+        currentSquad = j.squad || undefined;
+        residente.setExternalPause(Boolean(j.paused), j.reason ?? undefined);
+      } catch {}
+    };
+    void syncSpend();
+    setInterval(() => void syncSpend(), 15_000).unref();
+  }
 });
 
 // Um erro isolado (um pipe que fechou, um arquivo que sumiu) não pode derrubar o painel.

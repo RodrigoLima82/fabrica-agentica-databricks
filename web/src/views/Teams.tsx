@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { RolePreset, Team, TeamPlan, TeamTask } from '../../../shared/types.ts';
+import type { RolePreset, TaskTrace, Team, TeamPlan, TeamTask } from '../../../shared/types.ts';
 import { api, useLive } from '../api.ts';
 import { PERMISSION_MODES, ago, usd } from '../util.ts';
 import { ModelOptions, useModels } from '../models.ts';
@@ -10,9 +10,86 @@ const PHASE: Record<Team['phase'], { label: string; color: string }> = {
   working: { label: 'Trabalhando', color: '#0aac23' },
   challenge: { label: 'Rodada de desafio', color: '#f18a59' },
   synthesis: { label: 'Síntese', color: '#257de0' },
+  paused: { label: 'Pausado (orçamento)', color: '#dc3c3d' },
   done: { label: 'Concluído', color: '#8b93a5' },
   stopped: { label: 'Encerrado', color: '#5b6273' },
 };
+
+function fmtDur(ms?: number): string {
+  if (!ms || ms < 1000) return '<1s';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem ? `${m}m${rem}s` : `${m}m`;
+}
+
+function TraceModal({ traceId, onClose }: { traceId: string; onClose: () => void }) {
+  const [trace, setTrace] = useState<TaskTrace | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    api<TaskTrace>(`/api/traces/${encodeURIComponent(traceId)}`)
+      .then(setTrace)
+      .catch((e) => setErr((e as Error).message));
+  }, [traceId]);
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal wide" onClick={(e) => e.stopPropagation()}>
+        <h2>🔭 Trace {trace?.taskId ?? traceId.slice(0, 8)}</h2>
+        {err && <div className="error">{err}</div>}
+        {!trace && !err && <div className="muted">Carregando…</div>}
+        {trace && (
+          <>
+            <div className="muted small mono">
+              trace_id: {trace.traceId} · agent: {trace.agentKey}
+              {trace.role ? ` (${trace.role})` : ''}
+              {trace.squad ? ` · squad: ${trace.squad}` : ''}
+            </div>
+            <div className="row wrap" style={{ margin: '8px 0' }}>
+              <span className="chip static">💵 {usd(trace.costUSD)}</span>
+              <span className="chip static">🛠 {trace.toolCalls} tools</span>
+              <span className="chip static">⏱ {fmtDur(trace.durationMs)}</span>
+              <span className="chip static">📌 {trace.outcome}</span>
+              {trace.mlflow?.exported && (
+                <span className="chip static">
+                  MLflow ✔{' '}
+                  {trace.mlflow.traceUrl && (
+                    <a href={trace.mlflow.traceUrl} target="_blank" rel="noreferrer">
+                      abrir
+                    </a>
+                  )}
+                </span>
+              )}
+              {trace.mlflow && !trace.mlflow.exported && trace.mlflow.error && <span className="chip-warn">MLflow: {trace.mlflow.error}</span>}
+            </div>
+            <div className="file" style={{ maxHeight: '360px', overflow: 'auto' }}>
+              {trace.spans.length === 0 ? (
+                <div className="muted small">Nenhum span detalhado capturado nesta janela.</div>
+              ) : (
+                trace.spans.map((s) => (
+                  <div key={s.id} style={{ padding: '4px 0', borderBottom: '1px solid var(--line)' }}>
+                    <span className="mono small">
+                      {s.kind === 'llm' ? '🧠 LLM' : '🛠 TOOL'} <b>{s.name}</b>
+                      {s.ok === false ? ' ❌' : ''}
+                      {s.endedAt && s.endedAt > s.startedAt ? ` · ${fmtDur(s.endedAt - s.startedAt)}` : ''}
+                      {s.tokens ? ` · in:${s.tokens.input + s.tokens.cacheRead} out:${s.tokens.output}` : ''}
+                    </span>
+                    {s.detail && <div className="muted small">{s.detail}</div>}
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
+        <div className="modal-actions">
+          <button className="btn" onClick={onClose}>
+            Fechar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function FileModal({ teamId, path, onClose }: { teamId: string; path: string; onClose: () => void }) {
   const [text, setText] = useState<string>('Carregando…');
@@ -40,6 +117,7 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
   const { agents } = useLive();
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [file, setFile] = useState<string | null>(null);
+  const [traceId, setTraceId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -48,6 +126,9 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
   const pct = team.tasks.length ? Math.round((done / team.tasks.length) * 100) : 0;
   const teamAgents = Object.entries(team.agentKeys).map(([role, key]) => ({ role: team.roles.find((r) => r.id === role)!, agent: agents.find((a) => a.key === key) }));
   const cost = teamAgents.reduce((s, x) => s + (x.agent?.costUSD ?? 0), 0);
+  const limit = team.options.maxBudgetUSD !== undefined ? team.options.maxBudgetUSD + (team.budgetBonusUSD ?? 0) : undefined;
+  const doneWithCost = team.tasks.filter((t) => t.status === 'done' && typeof t.costUSD === 'number');
+  const avgTaskCost = doneWithCost.length ? doneWithCost.reduce((s, t) => s + (t.costUSD ?? 0), 0) / doneWithCost.length : done > 0 && cost > 0 ? cost / done : null;
   const open = team.questions.filter((q) => !q.answer);
   const active = team.phase !== 'done' && team.phase !== 'stopped';
 
@@ -83,11 +164,29 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
               </div>
               <div>{t.title}</div>
               {t.dependsOn.length > 0 && t.status === 'todo' && <div className="muted small">depende de {t.dependsOn.join(', ')}</div>}
-              {t.report && (
-                <button className="link small" onClick={() => setFile(t.report!)}>
-                  ver relatório
-                </button>
+              {(t.costUSD !== undefined || t.toolCalls !== undefined || t.durationMs !== undefined) && (
+                <div className="muted small mono">
+                  {[
+                    t.costUSD !== undefined ? usd(t.costUSD) : '',
+                    t.toolCalls !== undefined ? `${t.toolCalls} tools` : '',
+                    t.durationMs !== undefined ? fmtDur(t.durationMs) : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
               )}
+              <div className="row" style={{ gap: '8px' }}>
+                {t.report && (
+                  <button className="link small" onClick={() => setFile(t.report!)}>
+                    ver relatório
+                  </button>
+                )}
+                {t.traceId && (
+                  <button className="link small" onClick={() => setTraceId(t.traceId!)}>
+                    trace
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}
@@ -134,7 +233,10 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
             )}
           </div>
           <div className="muted small">
-            {team.cwd.replace(/^\/Users\/[^/]+/, '~')} · começou há {ago(team.createdAt)} {cost ? `· ${usd(cost)}` : ''}
+            {team.cwd.replace(/^\/Users\/[^/]+/, '~')} · começou há {ago(team.createdAt)}
+            {cost ? ` · ${usd(cost)}` : ''}
+            {limit !== undefined ? ` / teto ${usd(limit)}` : ''}
+            {avgTaskCost !== null ? ` · ~${usd(avgTaskCost)}/tarefa` : ''}
           </div>
         </div>
         <div className="team-head-side">
@@ -161,6 +263,24 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
           </button>
         ))}
       </div>
+
+      {team.phase === 'paused' && team.budgetPaused && (
+        <div className="needs-you" style={{ marginTop: '8px' }}>
+          <div className="needs-you-title">⏸ PAUSADO POR ORÇAMENTO</div>
+          <div className="small">{team.budgetPaused.reason}. O contexto das sessões foi mantido.</div>
+          <div className="row wrap" style={{ marginTop: '6px' }}>
+            <button className="btn small primary" onClick={() => void post('budget/resume', { addUSD: 5 })}>
+              ▶ Liberar +US$ 5 e retomar
+            </button>
+            <button className="btn small" onClick={() => void post('budget/resume', { addUSD: 15 })}>
+              ▶ +US$ 15
+            </button>
+            <button className="btn small ghost" onClick={() => void post('budget/resume', { clear: true })}>
+              Retomar sem teto
+            </button>
+          </div>
+        </div>
+      )}
 
       {expanded && (
         <>
@@ -215,6 +335,7 @@ function TeamCard({ team, onOpen }: { team: Team; onOpen: (key: string) => void 
         </>
       )}
       {file && <FileModal teamId={team.id} path={file} onClose={() => setFile(null)} />}
+      {traceId && <TraceModal traceId={traceId} onClose={() => setTraceId(null)} />}
     </div>
   );
 }
@@ -245,7 +366,7 @@ function NewTeam({ onDone }: { onDone: () => void }) {
   const [maxRoles, setMaxRoles] = useState(4);
   const [hint, setHint] = useState('');
   const [plan, setPlan] = useState<(TeamPlan & { costUSD?: number }) | null>(null);
-  const [opts, setOpts] = useState({ challenge: true, worktrees: false, permissionMode: 'default', model: '' });
+  const [opts, setOpts] = useState({ challenge: true, worktrees: false, permissionMode: 'default', model: '', maxBudgetUSD: '' });
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -272,7 +393,8 @@ function NewTeam({ onDone }: { onDone: () => void }) {
     setBusy('Subindo o time…');
     setErr(null);
     try {
-      await api('/api/teams', { body: { plan, cwd, options: opts } });
+      const budget = opts.maxBudgetUSD.trim() ? Number(opts.maxBudgetUSD.replace(',', '.')) : undefined;
+      await api('/api/teams', { body: { plan, cwd, options: { ...opts, maxBudgetUSD: budget } } });
       onDone();
     } catch (e) {
       setErr((e as Error).message);
@@ -455,6 +577,10 @@ function NewTeam({ onDone }: { onDone: () => void }) {
           <select value={opts.model} onChange={(e) => setOpts({ ...opts, model: e.target.value })}>
             <ModelOptions models={models} extra={opts.model} />
           </select>
+        </label>
+        <label>
+          Teto de orçamento (US$, opcional)
+          <input type="number" min={0.5} step={0.5} placeholder="sem teto" value={opts.maxBudgetUSD} onChange={(e) => setOpts({ ...opts, maxBudgetUSD: e.target.value })} />
         </label>
       </div>
       <p className="muted small">

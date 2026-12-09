@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, sta
 import { join, resolve, relative } from 'node:path';
 import { kvAll, kvPut, kvDelete } from './db.ts';
 import { HOME } from './config.ts';
-import { cleanEnv, sendPrompt, killSession } from './tmux.ts';
+import { cleanEnv, sendPrompt, sendKeys, killSession } from './tmux.ts';
 import { checkPermissionMode } from './roles.ts';
 import { roleSystemPrompt, ROLE_PRESETS } from './roles.ts';
 import type { Store } from './store.ts';
@@ -154,11 +154,38 @@ function taskPrompt(team: Team, task: TeamTask, role: TeamRole): string {
   ].join('\n');
 }
 
+/** Soma do custo de todos os agentes pertencentes a um time. */
+export function teamSpendUSD(team: Team, agents: Agent[]): number {
+  const keys = new Set(Object.values(team.agentKeys));
+  let sum = 0;
+  for (const a of agents) if (keys.has(a.key) && typeof a.costUSD === 'number') sum += a.costUSD;
+  return Math.round(sum * 10_000) / 10_000;
+}
+
+/** Teto efetivo do time (teto inicial + créditos extras liberados), ou undefined se sem teto. */
+export function effectiveTeamLimit(team: Team): number | undefined {
+  const base = team.options.maxBudgetUSD;
+  if (base === undefined || !Number.isFinite(base)) return undefined;
+  return Math.round((base + (team.budgetBonusUSD ?? 0)) * 100) / 100;
+}
+
+/** Calcula delta de custo, chamadas de ferramenta e duração de uma tarefa ao encerrar. */
+export function computeTaskMetrics(task: TeamTask, agent: Agent | undefined, now = Date.now()): { costUSD?: number; toolCalls?: number; durationMs?: number } {
+  const durationMs = task.assignedAt ? Math.max(0, now - task.assignedAt) : undefined;
+  const costUSD = agent?.costUSD !== undefined ? Math.max(0, Math.round((agent.costUSD - (task.costStartUSD ?? 0)) * 10_000) / 10_000) : undefined;
+  const toolCalls = agent?.toolCalls !== undefined ? Math.max(0, agent.toolCalls - (task.toolCallsStart ?? 0)) : undefined;
+  return { costUSD, toolCalls, durationMs };
+}
+
 export class Teams extends EventEmitter {
   private teams = new Map<string, Team>();
   private store: Store;
   private timer: NodeJS.Timeout | null = null;
   private lastJson = '';
+  /** Gate de orçamento global (Residente / squad): quando devolve um motivo, pausa o despacho de novas tarefas. */
+  isGloballyPaused?: () => string | null;
+  /** Callback ao concluir ou pausar uma tarefa: permite emitir o trace unificado e gravar `task.traceId`. */
+  onTaskFinished?: (info: { team: Team; task: TeamTask; role: TeamRole; agentKey: string; agent?: Agent; outcome: 'done' | 'paused' }) => string | undefined;
 
   constructor(store: Store) {
     super();
@@ -209,7 +236,7 @@ export class Teams extends EventEmitter {
       '-p',
       '--output-format', 'json',
       '--json-schema', JSON.stringify(PLAN_SCHEMA),
-      '--model', process.env.FABRICA_PLANNER_MODEL ?? 'sonnet',
+      '--model', process.env.FABRICA_PLANNER_MODEL || 'sonnet',
       '--tools', 'Read,Glob,Grep',
       '--no-session-persistence',
       '--max-budget-usd', '1.5',
@@ -414,12 +441,26 @@ export class Teams extends EventEmitter {
         }
         const task = ctx.team.tasks.find((t) => t.id.toUpperCase() === id);
         if (!task) return `erro: tarefa "${args[0]}" não existe. Rode \`fabrica tasks\`.`;
+        const now = Date.now();
+        const liveAgent = this.store.getAgent(agentKey);
+        const metrics = computeTaskMetrics(task, liveAgent, now);
         task.status = 'done';
-        task.doneAt = Date.now();
+        task.doneAt = now;
+        if (metrics.costUSD !== undefined) task.costUSD = metrics.costUSD;
+        if (metrics.toolCalls !== undefined) task.toolCalls = metrics.toolCalls;
+        if (metrics.durationMs !== undefined) task.durationMs = metrics.durationMs;
         if (report) task.report = resolve(agent.cwd, report);
+        const traceId = this.onTaskFinished?.({ team: ctx.team, task, role: ctx.role, agentKey, agent: liveAgent, outcome: 'done' });
+        if (traceId) task.traceId = traceId;
         this.store.setProgress(agentKey, 100, `${task.id} concluída`);
         this.save(ctx.team);
-        ev('team', `${ctx.role.emoji} ${task.id} concluída: ${task.title}`, task.report);
+        const extra = [
+          task.costUSD !== undefined ? `US$ ${task.costUSD.toFixed(2)}` : '',
+          task.toolCalls !== undefined ? `${task.toolCalls} tools` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        ev('team', `${ctx.role.emoji} ${task.id} concluída: ${task.title}${extra ? ` (${extra})` : ''}`, task.report);
         const next = readyTasks(ctx.team, ctx.role.id)[0];
         return next ? `ok: ${task.id} concluída. A próxima tarefa (${next.id}) chegará em instantes.` : `ok: ${task.id} concluída. Sem mais tarefas para você agora; aguarde.`;
       }
@@ -472,6 +513,92 @@ export class Teams extends EventEmitter {
     this.emitIfChanged();
   }
 
+  /** Atualiza (ou remove, se null) o teto de orçamento de um time. */
+  setTeamBudget(id: string, maxBudgetUSD: number | null): Team {
+    const t = this.teams.get(id);
+    if (!t) throw Object.assign(new Error('time não encontrado'), { status: 404 });
+    if (maxBudgetUSD === null) {
+      delete t.options.maxBudgetUSD;
+      delete t.budgetBonusUSD;
+      if (t.phase === 'paused' && t.budgetPaused) {
+        t.phase = t.pausedFromPhase ?? 'working';
+        delete t.pausedFromPhase;
+        delete t.budgetPaused;
+      }
+    } else {
+      t.options.maxBudgetUSD = Math.round(maxBudgetUSD * 100) / 100;
+    }
+    this.save(t);
+    this.store.nudge();
+    return t;
+  }
+
+  /** Libera crédito extra (ou remove o teto) e retoma um time pausado por orçamento sem perder o contexto. */
+  resumeTeamBudget(id: string, opts: { addUSD?: number; clear?: boolean }): Team {
+    const t = this.teams.get(id);
+    if (!t) throw Object.assign(new Error('time não encontrado'), { status: 404 });
+    if (opts.clear) {
+      delete t.options.maxBudgetUSD;
+      delete t.budgetBonusUSD;
+    } else if (opts.addUSD !== undefined) {
+      const add = Math.round(opts.addUSD * 100) / 100;
+      t.budgetBonusUSD = Math.round(((t.budgetBonusUSD ?? 0) + add) * 100) / 100;
+    }
+    if (t.phase === 'paused') {
+      t.phase = t.pausedFromPhase ?? 'working';
+      delete t.pausedFromPhase;
+      delete t.budgetPaused;
+    }
+    const newLimit = effectiveTeamLimit(t);
+    this.store.recordEvent({
+      uid: `team:${t.id}:budget-resume:${Date.now()}`,
+      agentKey: `team:${t.id}`,
+      agentName: t.nick ?? t.name,
+      ts: Date.now(),
+      kind: 'team',
+      title: newLimit !== undefined ? `▶ Time ${t.nick ?? t.name} retomado (novo teto: US$ ${newLimit.toFixed(2)})` : `▶ Time ${t.nick ?? t.name} retomado (sem teto)`,
+    });
+    this.save(t);
+    this.store.nudge();
+    return t;
+  }
+
+  private async pauseTeamForBudget(team: Team, spentUSD: number, limitUSD: number): Promise<void> {
+    if (team.phase === 'working' || team.phase === 'challenge' || team.phase === 'synthesis') {
+      team.pausedFromPhase = team.phase;
+    }
+    team.phase = 'paused';
+    const now = Date.now();
+    const reason = `Orçamento do time atingido: US$ ${spentUSD.toFixed(2)} de US$ ${limitUSD.toFixed(2)}`;
+    team.budgetPaused = { at: now, spentUSD, limitUSD, reason };
+    // Interrompe agentes ativos (Escape) preservando o contexto para poder retomar depois.
+    for (const key of Object.values(team.agentKeys)) {
+      const a = this.store.getAgent(key);
+      if (a?.tmux?.alive && a.state === 'working') {
+        await sendKeys(a.tmux.session, 'Escape').catch(() => {});
+      }
+    }
+    // Registra trace de pausa para qualquer tarefa em andamento.
+    for (const task of team.tasks) {
+      if (task.status !== 'doing') continue;
+      const role = team.roles.find((r) => r.id === task.role);
+      const ak = team.agentKeys[task.role];
+      if (role && ak) {
+        this.onTaskFinished?.({ team, task, role, agentKey: ak, agent: this.store.getAgent(ak), outcome: 'paused' });
+      }
+    }
+    this.store.recordEvent({
+      uid: `team:${team.id}:budget-pause:${now}`,
+      agentKey: `team:${team.id}`,
+      agentName: team.nick ?? team.name,
+      ts: now,
+      kind: 'alert',
+      title: `⏸ ${reason} — agentes pausados`,
+    });
+    this.save(team);
+    this.store.nudge();
+  }
+
   // ---------------- orquestração ----------------
 
   private agentOf(team: Team, roleId: string): Agent | undefined {
@@ -484,8 +611,21 @@ export class Teams extends EventEmitter {
   }
 
   private async orchestrate(): Promise<void> {
+    const globallyPaused = this.isGloballyPaused?.() ?? null;
     for (const team of this.teams.values()) {
-      if (team.phase === 'done' || team.phase === 'stopped') continue;
+      if (team.phase === 'done' || team.phase === 'stopped' || team.phase === 'paused') continue;
+
+      // Checa teto de orçamento do próprio time antes de despachar trabalho.
+      const limit = effectiveTeamLimit(team);
+      if (limit !== undefined) {
+        const spent = teamSpendUSD(team, this.store.agents);
+        if (spent >= limit) {
+          await this.pauseTeamForBudget(team, spent, limit);
+          continue;
+        }
+      }
+
+      if (globallyPaused) continue;
 
       if (team.phase === 'working') {
         let changed = false;
@@ -498,6 +638,8 @@ export class Teams extends EventEmitter {
             if (holder && (!holder.tmux?.alive || holder.state === 'ended')) {
               doing.status = 'todo';
               delete doing.assignedAt;
+              delete doing.costStartUSD;
+              delete doing.toolCallsStart;
               changed = true;
               this.store.recordEvent({ uid: `team:${team.id}:reset:${doing.id}:${Date.now()}`, agentKey: holder.key, agentName: holder.name, ts: Date.now(), kind: 'team', title: `⚠️ ${doing.id} voltou para "A fazer": a sessão de ${role.title} encerrou no meio da tarefa` });
             }
@@ -512,9 +654,11 @@ export class Teams extends EventEmitter {
               console.error(`[fabrica] falha ao atribuir ${next.id} para ${role.id}:`, err);
               continue;
             }
-            // Marca como "doing" só depois do envio confirmado.
+            // Marca como "doing" só depois do envio confirmado, registrando linha de base de custo e ferramentas.
             next.status = 'doing';
             next.assignedAt = Date.now();
+            next.costStartUSD = agent!.costUSD ?? 0;
+            next.toolCallsStart = agent!.toolCalls ?? 0;
             changed = true;
             this.store.recordEvent({ uid: `team:${team.id}:assign:${next.id}`, agentKey: agent!.key, agentName: agent!.name, ts: Date.now(), kind: 'team', title: `${role.emoji} recebeu ${next.id}: ${next.title}` });
           }
@@ -627,13 +771,46 @@ export class Teams extends EventEmitter {
       if (!b.plan || !b.cwd) throw new h.HttpError(400, 'plano e pasta são obrigatórios');
       const cwd = resolve(b.cwd.replace(/^~/, HOME));
       if (!existsSync(cwd)) throw new h.HttpError(400, `pasta não existe: ${cwd}`);
+      let maxBudgetUSD: number | undefined;
+      if (b.options?.maxBudgetUSD !== undefined && b.options.maxBudgetUSD !== null && String(b.options.maxBudgetUSD) !== '') {
+        if (typeof b.options.maxBudgetUSD !== 'number' || !Number.isFinite(b.options.maxBudgetUSD) || b.options.maxBudgetUSD < 0.5 || b.options.maxBudgetUSD > 10_000) {
+          throw new h.HttpError(400, 'o teto do time precisa ficar entre US$ 0,50 e US$ 10.000');
+        }
+        maxBudgetUSD = Math.round(b.options.maxBudgetUSD * 100) / 100;
+      }
       const team = await this.create(b.plan, cwd, {
         challenge: b.options?.challenge ?? true,
         worktrees: b.options?.worktrees ?? false,
         permissionMode: checkPermissionMode(b.options?.permissionMode ?? 'default', h.HttpError),
         model: b.options?.model || undefined,
+        maxBudgetUSD,
       });
       h.json(res, 201, team);
+    });
+
+    route('POST', '/api/teams/:id/budget', async (req, res, [id]) => {
+      const b = await h.readBody<{ maxBudgetUSD?: unknown }>(req);
+      if (b.maxBudgetUSD === null || b.maxBudgetUSD === '') {
+        h.json(res, 200, this.setTeamBudget(decodeURIComponent(id), null));
+        return;
+      }
+      if (typeof b.maxBudgetUSD !== 'number' || !Number.isFinite(b.maxBudgetUSD) || b.maxBudgetUSD < 0.5 || b.maxBudgetUSD > 10_000) {
+        throw new h.HttpError(400, 'o teto do time precisa ficar entre US$ 0,50 e US$ 10.000');
+      }
+      h.json(res, 200, this.setTeamBudget(decodeURIComponent(id), b.maxBudgetUSD));
+    });
+
+    route('POST', '/api/teams/:id/budget/resume', async (req, res, [id]) => {
+      const b = await h.readBody<{ addUSD?: unknown; clear?: unknown }>(req);
+      if (b.clear === true) {
+        h.json(res, 200, this.resumeTeamBudget(decodeURIComponent(id), { clear: true }));
+        return;
+      }
+      const raw = b.addUSD === undefined ? 5 : b.addUSD;
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0.5 || raw > 10_000) {
+        throw new h.HttpError(400, 'o crédito extra precisa ficar entre US$ 0,50 e US$ 10.000');
+      }
+      h.json(res, 200, this.resumeTeamBudget(decodeURIComponent(id), { addUSD: raw }));
     });
 
     route('POST', '/api/teams/:id/answer', async (req, res, [id]) => {

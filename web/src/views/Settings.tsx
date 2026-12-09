@@ -9,12 +9,31 @@ interface Campo {
   env: string;
   grupo: string;
   rotulo: string;
-  tipo: 'modelo' | 'opcao' | 'bool' | 'lista' | 'url' | 'fuso' | 'texto';
+  tipo: 'modelo' | 'opcao' | 'bool' | 'lista' | 'url' | 'fuso' | 'texto' | 'uc_tabela';
   opcoes?: [string, string][];
   ajuda?: string;
   valor: string;
   padrao: string;
   alterado: boolean;
+}
+
+interface SquadStatus {
+  id: string;
+  name: string;
+  members: string[];
+  action: 'warn' | 'pause';
+  dailyCapUSD: number | null;
+  effectiveDailyCapUSD: number | null;
+  bonusDayUSD: number;
+  spentTodayUSD: number;
+  monthlyCapUSD: number | null;
+  effectiveMonthlyCapUSD: number | null;
+  bonusMonthUSD: number;
+  spentMonthUSD: number;
+  limitHit: boolean;
+  paused: boolean;
+  reason: string | null;
+  byUser: { email: string; todayUSD: number; monthUSD: number }[];
 }
 
 interface Skills {
@@ -35,7 +54,7 @@ interface Config {
   skills: Skills;
 }
 
-const GRUPOS = ['Modelos', 'Permissões', 'MCPs', 'Skills', 'Geral'];
+const GRUPOS = ['Modelos', 'Permissões', 'MCPs', 'Skills', 'Orçamento', 'Observabilidade', 'Geral'];
 const ROTULO_INSTALACAO: Record<string, string> = {
   app: 'App',
   workspace: 'Workspace',
@@ -203,6 +222,8 @@ export function SettingsView() {
         </button>
       </section>
 
+      <SquadBudgetsCard admin={cfg.admin} />
+
       <section className="cfg-card">
         <h3>🏗️ Instalação (definida no setup)</h3>
         <div className="cfg-grid">
@@ -243,6 +264,194 @@ export function SettingsView() {
         </div>
       )}
 
+    </section>
+  );
+}
+
+const fmtUsd = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'USD' }).format(v);
+
+function SquadBudgetsCard({ admin }: { admin: boolean }) {
+  const [squads, setSquads] = useState<SquadStatus[]>([]);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState({ id: '', name: '', members: '', dailyCapUSD: '50', monthlyCapUSD: '', action: 'pause' as 'warn' | 'pause' });
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const load = () =>
+    api<{ squads: SquadStatus[] }>('/api/squads')
+      .then((r) => setSquads(r.squads ?? []))
+      .catch(() => {});
+
+  useEffect(() => {
+    void load();
+    const t = setInterval(() => void load(), 15_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const save = async () => {
+    setErr('');
+    setMsg('');
+    try {
+      await api('/api/squads', {
+        body: {
+          id: draft.id || undefined,
+          name: draft.name,
+          members: draft.members,
+          dailyCapUSD: draft.dailyCapUSD.trim() ? Number(draft.dailyCapUSD.replace(',', '.')) : null,
+          monthlyCapUSD: draft.monthlyCapUSD.trim() ? Number(draft.monthlyCapUSD.replace(',', '.')) : null,
+          action: draft.action,
+        },
+      });
+      setEditing(false);
+      setMsg('Squad salva.');
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const resume = async (id: string, addUSD: number, period: 'day' | 'month') => {
+    setErr('');
+    try {
+      await api(`/api/squads/${encodeURIComponent(id)}/resume`, { body: { addUSD, period } });
+      setMsg(`+${fmtUsd(addUSD)} liberados e agentes da squad retomados.`);
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  const remove = async (id: string, name: string) => {
+    if (!confirm(`Remover o orçamento da squad "${name}"?`)) return;
+    setErr('');
+    try {
+      await api(`/api/squads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  };
+
+  return (
+    <section className="cfg-card cfg-wide">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+        <h3>💰 Orçamento por Squad</h3>
+        {admin && (
+          <button
+            className="btn small"
+            onClick={() => {
+              setDraft({ id: '', name: '', members: '', dailyCapUSD: '50', monthlyCapUSD: '', action: 'pause' });
+              setEditing((v) => !v);
+            }}
+          >
+            {editing ? 'Cancelar' : '＋ Nova squad'}
+          </button>
+        )}
+      </div>
+      <p className="muted small">
+        Consolida o gasto dos usuários da squad no Lakebase. Quando a ação é “Pausar agentes”, todos os agentes da squad param automaticamente ao atingir 100% mantendo o contexto para retomar.
+      </p>
+      {msg && <div className="small muted">{msg}</div>}
+      {err && <div className="error small">{err}</div>}
+
+      {editing && admin && (
+        <div className="cfg-fields" style={{ marginBottom: '12px', padding: '10px', border: '1px solid var(--line)', borderRadius: '8px' }}>
+          <label className="cfg-field">
+            <span className="cfg-label">Nome da squad</span>
+            <input value={draft.name} placeholder="ex.: Squad Dados" onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+          </label>
+          <label className="cfg-field">
+            <span className="cfg-label">Membros (e-mails, *@dominio.com ou *)</span>
+            <input value={draft.members} placeholder="ana@empresa.com, *@dados.empresa.com" onChange={(e) => setDraft({ ...draft, members: e.target.value })} />
+          </label>
+          <label className="cfg-field">
+            <span className="cfg-label">Teto diário (US$)</span>
+            <input type="number" min={0.5} step={1} value={draft.dailyCapUSD} placeholder="opcional" onChange={(e) => setDraft({ ...draft, dailyCapUSD: e.target.value })} />
+          </label>
+          <label className="cfg-field">
+            <span className="cfg-label">Teto mensal (US$)</span>
+            <input type="number" min={0.5} step={5} value={draft.monthlyCapUSD} placeholder="opcional" onChange={(e) => setDraft({ ...draft, monthlyCapUSD: e.target.value })} />
+          </label>
+          <label className="cfg-field">
+            <span className="cfg-label">Ao atingir 100%</span>
+            <select value={draft.action} onChange={(e) => setDraft({ ...draft, action: e.target.value as 'warn' | 'pause' })}>
+              <option value="pause">Pausar agentes da squad</option>
+              <option value="warn">Apenas avisar</option>
+            </select>
+          </label>
+          <div className="row" style={{ alignItems: 'flex-end' }}>
+            <button className="btn small primary" onClick={() => void save()}>
+              Salvar squad
+            </button>
+          </div>
+        </div>
+      )}
+
+      {squads.length === 0 ? (
+        <div className="muted small">Nenhuma squad configurada ainda.</div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          {squads.map((s) => (
+            <div key={s.id} style={{ padding: '10px', border: '1px solid var(--line)', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <b>{s.name}</b> <span className="mono small muted">({s.members.join(', ')})</span>
+                </div>
+                <span className={s.paused ? 'chip-warn' : 'chip static'}>
+                  {s.paused ? '⏸ Pausada' : s.limitHit ? '⚠️ Teto atingido' : s.action === 'pause' ? '● Ativa (auto-pausa)' : '● Ativa (aviso)'}
+                </span>
+              </div>
+              <div className="small mono">
+                {s.effectiveDailyCapUSD !== null && (
+                  <span>
+                    Hoje: <b>{fmtUsd(s.spentTodayUSD)}</b> / {fmtUsd(s.effectiveDailyCapUSD)}
+                    {s.bonusDayUSD > 0 ? ` (+${fmtUsd(s.bonusDayUSD)})` : ''}{' '}
+                  </span>
+                )}
+                {s.effectiveMonthlyCapUSD !== null && (
+                  <span>
+                    · Mês: <b>{fmtUsd(s.spentMonthUSD)}</b> / {fmtUsd(s.effectiveMonthlyCapUSD)}
+                    {s.bonusMonthUSD > 0 ? ` (+${fmtUsd(s.bonusMonthUSD)})` : ''}
+                  </span>
+                )}
+              </div>
+              {s.byUser.length > 0 && (
+                <div className="small muted">
+                  Por pessoa: {s.byUser.map((u) => `${u.email}: ${fmtUsd(u.todayUSD)} hoje`).join(' · ')}
+                </div>
+              )}
+              {admin && (
+                <div className="row wrap" style={{ gap: '6px' }}>
+                  {(s.paused || s.limitHit) && (
+                    <button className="btn small primary" onClick={() => void resume(s.id, 10, s.effectiveDailyCapUSD !== null ? 'day' : 'month')}>
+                      ▶ Liberar +US$ 10 e retomar
+                    </button>
+                  )}
+                  <button
+                    className="btn small ghost"
+                    onClick={() => {
+                      setDraft({
+                        id: s.id,
+                        name: s.name,
+                        members: s.members.join(', '),
+                        dailyCapUSD: s.dailyCapUSD !== null ? String(s.dailyCapUSD) : '',
+                        monthlyCapUSD: s.monthlyCapUSD !== null ? String(s.monthlyCapUSD) : '',
+                        action: s.action,
+                      });
+                      setEditing(true);
+                    }}
+                  >
+                    Editar
+                  </button>
+                  <button className="btn small ghost" onClick={() => void remove(s.id, s.name)}>
+                    Remover
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -32,9 +32,60 @@ export function computeAlerts(agents: Agent[], teams: Team[], now = Date.now()):
     if (a.lastDenied) {
       alerts.push({ ...base, id: `${a.key}:denied`, severity: 'high', kind: 'needs_you', message: `O modo auto negou uma ação (${a.lastDenied.what}) — precisa da sua aprovação`, since: a.lastDenied.ts });
     }
+    // Alerta de baixa eficiência / possível loop em agente avulso (sem tarefa de time associada)
+    if (
+      !a.teamId &&
+      a.state === 'working' &&
+      (a.costUSD ?? 0) >= THRESHOLDS.efficiencyCostUSD &&
+      (a.toolCalls ?? 0) >= THRESHOLDS.efficiencyToolCalls &&
+      (a.progress ?? 0) === 0 &&
+      now - a.stateSince >= THRESHOLDS.efficiencyMinMin * 60_000
+    ) {
+      alerts.push({
+        ...base,
+        id: `${a.key}:efficiency`,
+        severity: 'medium',
+        kind: 'efficiency',
+        message: `Possível loop/baixa eficiência: US$ ${a.costUSD!.toFixed(2)} e ${a.toolCalls} ferramentas sem avanço há ${min(now - a.stateSince)} min`,
+        since: a.stateSince + THRESHOLDS.efficiencyMinMin * 60_000,
+      });
+    }
   }
+  const byKey = new Map(agents.map((a) => [a.key, a]));
   for (const t of teams) {
     if (t.phase === 'done' || t.phase === 'stopped') continue;
+    if (t.phase === 'paused' && t.budgetPaused) {
+      alerts.push({
+        id: `team:${t.id}:budget`,
+        agentKey: `team:${t.id}`,
+        agentName: t.nick ?? t.name,
+        severity: 'high',
+        kind: 'budget',
+        message: `Time pausado por orçamento: US$ ${t.budgetPaused.spentUSD.toFixed(2)} de US$ ${t.budgetPaused.limitUSD.toFixed(2)}`,
+        since: t.budgetPaused.at,
+      });
+    }
+    // Alerta de baixa eficiência por tarefa em andamento (gasto + ferramentas sem concluir)
+    for (const task of t.tasks) {
+      if (task.status !== 'doing' || !task.assignedAt) continue;
+      const ak = t.agentKeys[task.role];
+      const ag = ak ? byKey.get(ak) : undefined;
+      if (!ag || ag.state !== 'working') continue;
+      const deltaCost = Math.max(0, (ag.costUSD ?? 0) - (task.costStartUSD ?? 0));
+      const deltaTools = Math.max(0, (ag.toolCalls ?? 0) - (task.toolCallsStart ?? 0));
+      const elapsed = now - task.assignedAt;
+      if (deltaCost >= THRESHOLDS.efficiencyCostUSD && deltaTools >= THRESHOLDS.efficiencyToolCalls && elapsed >= THRESHOLDS.efficiencyMinMin * 60_000) {
+        alerts.push({
+          id: `team:${t.id}:eff:${task.id}`,
+          agentKey: ag.key,
+          agentName: `${t.nick ?? t.name} · ${ag.name}`,
+          severity: 'medium',
+          kind: 'efficiency',
+          message: `Tarefa ${task.id} gastou US$ ${deltaCost.toFixed(2)} com ${deltaTools} ferramentas em ${min(elapsed)} min sem concluir`,
+          since: task.assignedAt + THRESHOLDS.efficiencyMinMin * 60_000,
+        });
+      }
+    }
     for (const q of t.questions) {
       if (q.answer) continue;
       alerts.push({

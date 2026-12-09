@@ -63,6 +63,8 @@ export interface Agent {
   linesAdded?: number;
   linesRemoved?: number;
   tokens?: TokenTotals;
+  /** Total cumulativo de chamadas de ferramenta nesta sessão (incluindo herança). */
+  toolCalls?: number;
   model?: string;
   permissionMode?: string;
 
@@ -114,7 +116,7 @@ export interface Alert {
   agentKey: string;
   agentName: string;
   severity: AlertSeverity;
-  kind: 'needs_you' | 'stuck' | 'waiting' | 'ended' | 'cost' | 'question';
+  kind: 'needs_you' | 'stuck' | 'waiting' | 'ended' | 'cost' | 'question' | 'budget' | 'efficiency';
   message: string;
   since: number;
 }
@@ -145,6 +147,15 @@ export interface TeamTask {
   assignedAt?: number;
   doneAt?: number;
   report?: string;
+  /** Custo e chamadas de ferramenta do agente ao receber a tarefa (base do delta). */
+  costStartUSD?: number;
+  toolCallsStart?: number;
+  /** Custo, ferramentas e duração efetivos desta tarefa (calculados ao concluir). */
+  costUSD?: number;
+  toolCalls?: number;
+  durationMs?: number;
+  /** Trace unificado gerado para esta tarefa (local e/ou MLflow). */
+  traceId?: string;
 }
 
 export interface TeamQuestion {
@@ -157,7 +168,7 @@ export interface TeamQuestion {
   answeredAt?: number;
 }
 
-export type TeamPhase = 'working' | 'challenge' | 'synthesis' | 'done' | 'stopped';
+export type TeamPhase = 'working' | 'challenge' | 'synthesis' | 'paused' | 'done' | 'stopped';
 
 export interface TeamPlan {
   name: string;
@@ -166,6 +177,13 @@ export interface TeamPlan {
   tasks: Omit<TeamTask, 'status'>[];
   outOfScope: string[];
   acceptance: string[];
+}
+
+export interface TeamBudgetPause {
+  at: number;
+  spentUSD: number;
+  limitUSD: number;
+  reason: string;
 }
 
 export interface Team {
@@ -184,12 +202,62 @@ export interface Team {
   acceptance: string[];
   questions: TeamQuestion[];
   agentKeys: Record<string, string>; // roleId -> agentKey
-  options: { challenge: boolean; worktrees: boolean; permissionMode: string; model?: string };
+  options: { challenge: boolean; worktrees: boolean; permissionMode: string; model?: string; maxBudgetUSD?: number };
   synthesisPath?: string;
   /** ids dos papéis que concluíram a rodada de desafio (persistido para sobreviver a restart do serviço). */
   challengeDone?: string[];
   /** Quando os prompts de desafio foram enviados; ausente = ainda não enviados (ex.: após restart). */
   challengeSentAt?: number;
+  /** Fase em que o time estava quando pausou por orçamento (para retomar exatamente de onde parou). */
+  pausedFromPhase?: 'working' | 'challenge' | 'synthesis';
+  /** Estado de pausa por teto de orçamento do time. */
+  budgetPaused?: TeamBudgetPause;
+  /** Crédito extra liberado sobre o teto inicial do time. */
+  budgetBonusUSD?: number;
+}
+
+/** Span de modelo (LLM) ou ferramenta capturado no transcript para o trace unificado da tarefa. */
+export interface TraceSpan {
+  id: string;
+  kind: 'llm' | 'tool';
+  name: string;
+  model?: string;
+  startedAt: number;
+  endedAt?: number;
+  ok?: boolean;
+  tokens?: TokenTotals;
+  detail?: string;
+}
+
+/** Trace unificado de uma tarefa ou rodada: modelo + ferramentas + identidade do agente/tarefa/squad. */
+export interface TaskTrace {
+  traceId: string;
+  agentKey: string;
+  agentName: string;
+  role?: string;
+  teamId?: string;
+  teamName?: string;
+  taskId?: string;
+  taskTitle?: string;
+  sessionId?: string;
+  user?: string;
+  squad?: string;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  outcome: 'done' | 'paused' | 'error' | 'needs_you';
+  costUSD: number;
+  toolCalls: number;
+  tokens: TokenTotals;
+  spans: TraceSpan[];
+  mlflow?: {
+    exported: boolean;
+    endpoint?: string;
+    experimentId?: string;
+    ucTable?: string;
+    traceUrl?: string;
+    error?: string;
+  };
 }
 
 export type ServerMessage =

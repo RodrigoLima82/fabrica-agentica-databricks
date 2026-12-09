@@ -72,6 +72,26 @@ export interface ResidenteCounts {
   costUSD: number;
 }
 
+export type CapAction = 'warn' | 'pause';
+
+export interface ResidenteSpend {
+  today: number;
+  cap: number;
+  baseCap: number;
+  bonusToday: number;
+  action: CapAction;
+  paused: boolean;
+  pauseReason?: string;
+  pauseSource?: 'daily' | 'squad';
+  since: number;
+}
+
+export interface ResidenteEfficiency {
+  tasksDoneToday: number;
+  totalTaskCostToday: number;
+  avgCostPerTaskUSD: number | null;
+}
+
 export interface ResidenteState {
   now: number;
   lastSeen: number | null;
@@ -84,7 +104,8 @@ export interface ResidenteState {
   ignoredAlerts: Alert[];
   resolvedAlerts: ResolvedAlert[];
   journal: AgentEvent[];
-  spend: { today: number; cap: number; since: number };
+  spend: ResidenteSpend;
+  efficiency: ResidenteEfficiency;
   summarizing: boolean;
 }
 
@@ -411,6 +432,10 @@ export class Residente {
   private started = false;
   private lastSeen: number | undefined;
   private cap = DEFAULT_CAP_USD;
+  private capAction: CapAction = 'warn';
+  private capBonus: { day: string; usd: number } | undefined;
+  private dailyPausedDay: string | null = null;
+  private externalPause: { paused: boolean; reason?: string } = { paused: false };
   private summary: ResidenteSummary | undefined;
   private summarizing: Promise<ResidenteSummary | null> | null = null;
   /** Avisos que a Fábrica já viu (abertos agora ou ainda não resolvidos). */
@@ -422,12 +447,17 @@ export class Residente {
   private ledger = new Map<string, CostSession>();
   private capNotified = new Set<string>();
   private lastPrune = 0;
+  /** Chamado quando o orçamento estoura com ação "pausar": interrompe agentes ativos sem matar o contexto. */
+  onBudgetPause?: (info: { spent: number; cap: number; source: 'daily' | 'squad'; reason: string }) => Promise<void> | void;
 
   constructor(store: Store, teams: Teams) {
     this.store = store;
     this.teams = teams;
     this.lastSeen = kvGet<{ at: number }>(NS, 'seen')?.at;
-    this.cap = kvGet<{ dailyCapUSD: number }>(NS, 'settings')?.dailyCapUSD ?? DEFAULT_CAP_USD;
+    const saved = kvGet<{ dailyCapUSD?: number; capAction?: CapAction; capBonus?: { day: string; usd: number } }>(NS, 'settings');
+    this.cap = saved?.dailyCapUSD ?? DEFAULT_CAP_USD;
+    this.capAction = saved?.capAction === 'pause' ? 'pause' : 'warn';
+    this.capBonus = saved?.capBonus;
     this.summary = kvGet<ResidenteSummary>(NS, 'summary');
     this.resolved = kvGet<ResolvedAlert[]>(NS, 'resolved') ?? [];
     for (const o of kvAll<OpenAlert>(NS_OPEN)) this.open.set(o.id, o);
@@ -545,16 +575,80 @@ export class Residente {
     return sum;
   }
 
-  /** Avisos do teto diário, uma vez por dia e por nível (80% e 100%). O uid evita duplicar mesmo após reinício. */
+  /** Bônus extra liberado só para o dia de hoje. */
+  bonusToday(now = Date.now()): number {
+    return this.capBonus?.day === dayKey(now) ? this.capBonus.usd : 0;
+  }
+
+  /** Teto efetivo do dia (teto base + crédito extra liberado hoje). */
+  effectiveCap(now = Date.now()): number {
+    return Math.round((this.cap + this.bonusToday(now)) * 100) / 100;
+  }
+
+  /** Gasto acumulado no mês calendário atual. */
+  spendThisMonth(now = Date.now()): number {
+    const d = new Date(now);
+    d.setDate(1);
+    d.setHours(0, 0, 0, 0);
+    return this.spendSince(d.getTime());
+  }
+
+  /** Pausa externa vinda do orçamento da squad (Databricks Apps). */
+  setExternalPause(paused: boolean, reason?: string, now = Date.now()): void {
+    const was = this.externalPause.paused;
+    this.externalPause = { paused, reason: paused ? reason : undefined };
+    if (paused && !was) {
+      const msg = reason || 'Orçamento da squad atingido: agentes pausados automaticamente';
+      this.store.recordEvent({ uid: `residente:squad-pause:${now}`, agentKey: 'residente', agentName: 'Residente', ts: now, kind: 'alert', title: msg });
+      void this.onBudgetPause?.({ spent: this.spendSince(startOfDay(now)), cap: this.effectiveCap(now), source: 'squad', reason: msg });
+    }
+  }
+
+  /** Se o orçamento atual exige pausa dos agentes, devolve o motivo; senão null. */
+  budgetPauseReason(now = Date.now()): string | null {
+    if (this.externalPause.paused) return this.externalPause.reason || 'Orçamento da squad atingido';
+    if (this.capAction !== 'pause') return null;
+    const cap = this.effectiveCap(now);
+    const spent = this.spendSince(startOfDay(now));
+    if (spent >= cap) return `Teto diário de ${usd(cap)} atingido (${usd(spent)} hoje)`;
+    return null;
+  }
+
+  isBudgetPaused(now = Date.now()): boolean {
+    return this.budgetPauseReason(now) !== null;
+  }
+
+  private saveSettings(): void {
+    kvPut(NS, 'settings', { dailyCapUSD: this.cap, capAction: this.capAction, capBonus: this.capBonus });
+  }
+
+  /** Avisos do teto diário (80% e 100%) e pausa automática se `capAction === 'pause'`. */
   private checkCap(now: number): void {
+    const day = dayKey(now);
+    const cap = this.effectiveCap(now);
     const spent = this.spendSince(startOfDay(now));
     for (const level of [80, 100]) {
-      if (spent < (this.cap * level) / 100) continue;
-      const uid = `residente:cap:${dayKey(now)}:${level}`;
+      if (spent < (cap * level) / 100) continue;
+      const uid = `residente:cap:${day}:${level}:${cap.toFixed(2)}`;
       if (this.capNotified.has(uid)) continue;
       this.capNotified.add(uid);
-      const title = level === 100 ? `Teto diário de ${usd(this.cap)} atingido: já são ${usd(spent)} hoje` : `Gasto de hoje chegou a ${level}% do teto (${usd(spent)} de ${usd(this.cap)})`;
+      const title =
+        level === 100
+          ? this.capAction === 'pause'
+            ? `Teto diário de ${usd(cap)} atingido (${usd(spent)}): pausando agentes automaticamente`
+            : `Teto diário de ${usd(cap)} atingido: já são ${usd(spent)} hoje`
+          : `Gasto de hoje chegou a ${level}% do teto (${usd(spent)} de ${usd(cap)})`;
       this.store.recordEvent({ uid, agentKey: 'residente', agentName: 'Residente', ts: now, kind: 'alert', title });
+    }
+    if (this.capAction === 'pause' && spent >= cap) {
+      const pauseKey = `${day}:${cap.toFixed(2)}`;
+      if (this.dailyPausedDay !== pauseKey) {
+        this.dailyPausedDay = pauseKey;
+        const reason = `Teto diário de ${usd(cap)} atingido (${usd(spent)} hoje)`;
+        void this.onBudgetPause?.({ spent, cap, source: 'daily', reason });
+      }
+    } else if (spent < cap) {
+      this.dailyPausedDay = null;
     }
   }
 
@@ -594,9 +688,35 @@ export class Residente {
     return { since, events, counts };
   }
 
+  private efficiencyToday(dayStart: number): ResidenteEfficiency {
+    let tasksDoneToday = 0;
+    let totalTaskCostToday = 0;
+    let withCost = 0;
+    for (const t of this.teams.list()) {
+      for (const task of t.tasks) {
+        if (task.doneAt && task.doneAt >= dayStart) {
+          tasksDoneToday++;
+          if (typeof task.costUSD === 'number') {
+            totalTaskCostToday += task.costUSD;
+            withCost++;
+          }
+        }
+      }
+    }
+    return {
+      tasksDoneToday,
+      totalTaskCostToday: +totalTaskCostToday.toFixed(4),
+      avgCostPerTaskUSD: withCost > 0 ? +(totalTaskCostToday / withCost).toFixed(4) : null,
+    };
+  }
+
   state(now = Date.now()): ResidenteState {
     const g = this.gather(now);
     const dayStart = startOfDay(now);
+    const today = this.spendSince(dayStart);
+    const cap = this.effectiveCap(now);
+    const pauseReason = this.budgetPauseReason(now);
+    const pauseSource = this.externalPause.paused ? 'squad' : pauseReason ? 'daily' : undefined;
     return {
       now,
       lastSeen: this.lastSeen ?? null,
@@ -608,7 +728,18 @@ export class Residente {
       ignoredAlerts: this.store.alerts.filter((a) => this.dismissed.has(a.id)),
       resolvedAlerts: this.resolved,
       journal: queryEvents({ kinds: JOURNAL_KINDS, limit: 200 }).reverse().map(clipEvent),
-      spend: { today: this.spendSince(dayStart), cap: this.cap, since: dayStart },
+      spend: {
+        today,
+        cap,
+        baseCap: this.cap,
+        bonusToday: this.bonusToday(now),
+        action: this.capAction,
+        paused: pauseReason !== null,
+        pauseReason: pauseReason ?? undefined,
+        pauseSource,
+        since: dayStart,
+      },
+      efficiency: this.efficiencyToday(dayStart),
       summarizing: this.summarizing !== null,
     };
   }
@@ -636,9 +767,36 @@ export class Residente {
 
   setCap(value: number, now = Date.now()): number {
     this.cap = Math.round(value * 100) / 100;
-    kvPut(NS, 'settings', { dailyCapUSD: this.cap });
+    this.saveSettings();
     this.checkCap(now);
     return this.cap;
+  }
+
+  setCapAction(action: CapAction, now = Date.now()): CapAction {
+    this.capAction = action;
+    this.saveSettings();
+    this.checkCap(now);
+    return this.capAction;
+  }
+
+  /** Libera crédito extra para o dia atual e retoma o trabalho sem perder o contexto das sessões. */
+  resumeBudget(addUSD: number, now = Date.now()): ResidenteSpend {
+    const day = dayKey(now);
+    const prev = this.capBonus?.day === day ? this.capBonus.usd : 0;
+    const add = Math.round(addUSD * 100) / 100;
+    this.capBonus = { day, usd: Math.round((prev + add) * 100) / 100 };
+    this.dailyPausedDay = null;
+    this.saveSettings();
+    this.store.recordEvent({
+      uid: `residente:budget-resume:${now}`,
+      agentKey: 'residente',
+      agentName: 'Residente',
+      ts: now,
+      kind: 'alert',
+      title: `Orçamento retomado: +${usd(add)} liberados para hoje (novo teto: ${usd(this.effectiveCap(now))})`,
+    });
+    this.checkCap(now);
+    return this.state(now).spend;
   }
 
   /** Resume o que aconteceu desde a última visita. Devolve null se não há nada novo. */
@@ -703,11 +861,28 @@ export class Residente {
     });
 
     route('POST', '/api/residente/settings', async (req, res) => {
-      const b = await h.readBody<{ dailyCapUSD?: unknown }>(req);
-      if (typeof b.dailyCapUSD !== 'number') throw new h.HttpError(400, 'o teto diário precisa ser um número');
-      const v = Number(b.dailyCapUSD);
-      if (!Number.isFinite(v) || v < 0.5 || v > 10_000) throw new h.HttpError(400, 'o teto diário precisa ficar entre US$ 0,50 e US$ 10.000');
-      h.json(res, 200, { dailyCapUSD: this.setCap(v) });
+      const b = await h.readBody<{ dailyCapUSD?: unknown; capAction?: unknown }>(req);
+      if (b.dailyCapUSD === undefined && b.capAction === undefined) throw new h.HttpError(400, 'informe dailyCapUSD ou capAction');
+      if (b.dailyCapUSD !== undefined) {
+        if (typeof b.dailyCapUSD !== 'number') throw new h.HttpError(400, 'o teto diário precisa ser um número');
+        const v = Number(b.dailyCapUSD);
+        if (!Number.isFinite(v) || v < 0.5 || v > 10_000) throw new h.HttpError(400, 'o teto diário precisa ficar entre US$ 0,50 e US$ 10.000');
+        this.setCap(v);
+      }
+      if (b.capAction !== undefined) {
+        if (b.capAction !== 'warn' && b.capAction !== 'pause') throw new h.HttpError(400, 'capAction deve ser "warn" ou "pause"');
+        this.setCapAction(b.capAction);
+      }
+      h.json(res, 200, { dailyCapUSD: this.cap, capAction: this.capAction, spend: this.state().spend });
+    });
+
+    route('POST', '/api/residente/budget/resume', async (req, res) => {
+      const b = await h.readBody<{ addUSD?: unknown }>(req);
+      const raw = b.addUSD === undefined ? 5 : b.addUSD;
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0.5 || raw > 10_000) {
+        throw new h.HttpError(400, 'o crédito extra precisa ficar entre US$ 0,50 e US$ 10.000');
+      }
+      h.json(res, 200, { ok: true, spend: this.resumeBudget(raw) });
     });
 
     route('POST', '/api/residente/summarize', async (_req, res) => {

@@ -849,6 +849,38 @@ describe('residente', () => {
       assert.equal(r.status, 400);
     },
   );
+
+  test('capAction aceita warn/pause e rejeita valor inválido; budget/resume libera crédito extra', async () => {
+    const bad = await api('/api/residente/settings', { method: 'POST', headers: auth(), body: { capAction: 'kill' } });
+    assert.equal(bad.status, 400);
+    const ok = await api('/api/residente/settings', { method: 'POST', headers: auth(), body: { capAction: 'pause' } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.capAction, 'pause');
+
+    const badResume = await api('/api/residente/budget/resume', { method: 'POST', headers: auth(), body: { addUSD: 0.1 } });
+    assert.equal(badResume.status, 400);
+    const resumed = await api('/api/residente/budget/resume', { method: 'POST', headers: auth(), body: { addUSD: 5 } });
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.json.spend.bonusToday, 5);
+  });
+});
+
+describe('traces (unificados)', () => {
+  test('GET /api/traces, /api/traces/summary e /api/traces/:id respondem corretamente', async () => {
+    const list = await api('/api/traces', { headers: auth() });
+    assert.equal(list.status, 200);
+    assert.ok(Array.isArray(list.json));
+
+    const badLimit = await api('/api/traces?limit=999', { headers: auth() });
+    assert.equal(badLimit.status, 400);
+
+    const sum = await api('/api/traces/summary', { headers: auth() });
+    assert.equal(sum.status, 200);
+    assert.equal(typeof sum.json.totalTraces, 'number');
+
+    const missing = await api('/api/traces/inexistente', { headers: auth() });
+    assert.equal(missing.status, 404);
+  });
 });
 
 // ---------------- times ----------------

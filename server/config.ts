@@ -38,6 +38,10 @@ export const THRESHOLDS = {
   stuckAfterMin: 10, // working sem nenhuma escrita no transcript → "travado?"
   managedWaitingAlertMin: 15, // agente da Fábrica parado esperando você
   costAlertUSD: 20,
+  /** Alerta de baixa eficiência / possível loop (gasto e ferramentas sem fechar tarefa). */
+  efficiencyCostUSD: 2,
+  efficiencyToolCalls: 25,
+  efficiencyMinMin: 10,
 };
 
 export function ensureHome(): void {
